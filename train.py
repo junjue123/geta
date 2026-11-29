@@ -3344,6 +3344,9 @@ def main():
                         "cosine=前多后少; linear=每 epoch 均摊。两者总和都 = target")
     p.add_argument("--prune-floor", type=float, default=0.0, dest="prune_floor",
                    help="cosine 形状的尾部下限 (0=末期几乎不剪, 0.2=末期仍保留 20%% 权重)")
+    p.add_argument("--quant-calib-batches", type=int, default=8,
+                   dest="quant_calib_batches",
+                   help="激活量程标定用几个 batch(影响 q_m_act 初值; 默认 8)")
     p.add_argument("--prune-end-ratio", type=float, default=1.0,
                    dest="prune_end_ratio",
                    help="剪枝预算只投放到前 ratio 比例的期(1.0=旧行为), 其余期留恢复期")
