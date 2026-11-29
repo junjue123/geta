@@ -1991,6 +1991,10 @@ def run_experiment(args, mode):
     global DISTILL_RUNTIME
     set_seed(args.seed, args.deterministic,
              getattr(args, "cudnn_benchmark", False))
+    if getattr(args, "no_tf32", False):
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        print("[PRECISION] TF32 已禁用: cudnn conv / matmul 走 fp32 累加", flush=True)
     # 模型/数据集规格: arch 查表 + CLI 覆盖, 归一化统计跟着 dataset 走
     spec = model_spec(args.model, getattr(args, "num_classes", 0),
                       getattr(args, "img_size", 0))
@@ -3309,6 +3313,11 @@ def main():
                         "量化段自动关闭, 因为 q_m/d_quant 超出 fp16 动态范围")
     p.add_argument("--cudnn-benchmark", action="store_true", dest="cudnn_benchmark",
                    help="允许 cudnn 自动选 conv 算法(更快, 但同 seed 两次运行数值不可比)")
+    # 233: Ampere(如 3070)上 PyTorch 默认 cudnn.allow_tf32=True —— conv 的乘加在
+    # TF32(10 bit 尾数)里做, 相对误差 ~1e-3。它作用在每一个卷积、并进梯度,
+    # 所以"4bit 前沿 -2.18pt"里有多少是量化、多少是 TF32, 必须实测分离。
+    p.add_argument("--no-tf32", action="store_true", dest="no_tf32",
+                   help="禁用 TF32(cudnn conv 与 matmul 走真 fp32; 慢一些, 数值更准)")
     p.add_argument("--quick-test", action="store_true",
                    help="1 epoch, 无 warmup (验证链路)")
     p.add_argument("--random-data", action="store_true",
