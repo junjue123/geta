@@ -1,0 +1,3463 @@
+﻿diff --git a/only_train_once/__init__.py b/only_train_once/__init__.py
+index 4ee2fbe..48d1da1 100644
+--- a/only_train_once/__init__.py
++++ b/only_train_once/__init__.py
+@@ -143,6 +143,7 @@ class OTO:
+         max_bit_wt=16,
+         min_bit_act=2,
+         max_bit_act=16,
++        bit_schedule="step",
+         grad_clip_min=-1.0,
+         grad_clip_max=1.0,
+         verbose="False",
+@@ -172,6 +173,7 @@ class OTO:
+             max_bit_wt=max_bit_wt,
+             min_bit_act=min_bit_act,
+             max_bit_act=max_bit_act,
++            bit_schedule=bit_schedule,
+         )
+         return self._optimizer
+ 
+diff --git a/only_train_once/distillation/config.py b/only_train_once/distillation/config.py
+index 298f879..9967909 100644
+--- a/only_train_once/distillation/config.py
++++ b/only_train_once/distillation/config.py
+@@ -26,6 +26,7 @@ distill
+ 
+ import copy
+ import difflib
++import re
+ import sys
+ from pathlib import Path
+ 
+@@ -48,17 +49,23 @@ DISTILL_DEFAULTS = {
+             "max_count": 2,
+             "require_warmup_mid": True,  # 必须含热身中段快照(IB 论断的可证伪点)
+             "coordinate": "compression", # compression | epoch_even
+-            "weight": "ib",              # ib | uniform
+             "pick": "earliest",          # earliest | mid | end (E4 的 K=1 取样口径)
++            "dynamic": False,            # True: 每期刷新 dense/nearest/random 三教师
++            "dense_epoch": 50,           # dynamic 模式下的热身末 dense 教师
++            "nearest_window": 3,         # nearest 只从最近 N 个 epoch 里取
++            "random_window": 20,         # random 只从最近 N 个历史 epoch 里取
++            "random_seed": 1,            # random 采样种子(按 epoch 派生, 可复现)
+             "source_dir": "",            # 空 = 本次 run 的 out; 可指向别的实验目录
+             "source_mode": "",           # 空 = 本次 mode; 跨目录时要写(resnet20_baseline_ep* 等)
+             "admit_acc_delta": 0.02,     # acc >= acc(theta_t) - delta 才准入
+-            "weight": "ib",              # ib | uniform
++            # F7: step 级 EMA 教师, 顶替 nearest 位。nearest 是上一期的静态快照,
++            # 期内 390 step 完全不动 -> 教师滞后; EMA 每 every_steps 步跟一次,
++            # commit(每期开始)时重置为当前学生, 跨期不继承漂移。
++            "ema": {"enabled": False, "decay": 0.99, "every_steps": 10},
+         },
+         "cf": {                          # 反事实教师: 更宽松压缩配置套在当前权重
+             "enabled": False,
+             "implement": "shadow",       # shadow | none(只留 T_hist)
+-            "views": 2,                  # 参与 reward 的代表视图数(干净+2)
+         },
+     },
+ 
+@@ -72,26 +79,92 @@ DISTILL_DEFAULTS = {
+             "correctness": True,         # r += 1[pred==y]
+             "teacher_agreement": 1.0,    # lambda_T: T_cf 认可度(主密集项)
+             "clean_consistency": 0.5,    # lambda_C: 与干净视图同判且都对
++            "consistency_mode": "plain",  # plain(只要与干净视图同判) | conjunctive(M2: 同判 ∧ 两边都判对)
++            "mode": "binary",            # binary(0/1 求和) | ranked(E3: 组内名次 rank/(G-1))
+         },
+         "advantage": {
+             "normalize_std": False,      # False = Dr.GRPO 形式(去 std)
+-            "mode": "positive",          # positive(只留正优势) | signed
++            "mode": "positive",          # positive(只留正) | signed | fixed_ref | hybrid_ref(退化组才用固定参考)
++            "decouple_norm": False,      # E2: 三路 reward 先各自组内 z-score 再加权(GDPO)
+         },
+         "ref_kl": {                      # 压缩后策略漂移的锚(GRPO 里唯一剩下的 ref 位)
+             "enabled": False,
+             "beta": 0.03,
+-            "views": "clean",            # clean | all
++        },
++        # I1 蒸馏课程: 按压缩进度门控蒸馏强度(默认关)。
++        # 依据: 11-19 实测 A1/A5 的峰值都出现在 spars<=0.06, 崩盘起点都在 spars 0.09~0.16,
++        # 而全程无蒸馏的 C0 跑满 0.2991 仍稳在 0.8770 -> 蒸馏在轻压缩阶段有价值、在重压缩
++        # 阶段反而是破坏源。门控把"全程等权"改成"只在前段生效"。
++        "gate": {
++            "enabled": False,
++            "mode": "hard",              # hard(达到阈值直接关) | cosine(线性衰减, 阈值处归零)
++            "max_sparsity": 0.10,        # 剪枝比例达到该值即视为重压缩阶段
+         },
+     },
+ 
+     # ---------------- 表征层 ----------------
+     "feature": {
+         "enabled": False,
+-        "taps": ["layer2", "layer3", "avg_pool"],   # 特征取点
+-        "pick": "fixed",                 # fixed | deviation(按偏离量选)
+-        "divergence": "forward",         # forward(FKL) | reverse(RKL)
++        "mode": "chan_kl",               # chan_kl | attention | mgd | rkd
++        "taps": ["layer2", "layer3", "avg_pool"],   # 特征取点; 可写 ["auto"] 由 tap_level 推导
++        "tap_level": "stage",            # stage | block: taps=["auto"] 时按粒度自动展开
++        "divergence": "forward",         # forward(FKL) | reverse(RKL) (仅 chan_kl)
+         "budget": "sensitivity",         # uniform | sensitivity
+         "alpha": 1.0,
++        "target_ratio": 0.0,             # >0 时把特征项自动缩放到 target_ratio*CE
++        # AT: 通道维聚合后的空间 attention。p=2 对应 AT 原论文的平方和。
++        "attention": {"p": 2.0, "norm": "l2", "loss": "mse"},
++        # MGD: 遮住学生特征后用小 generator 重建教师完整特征；generator 只训练期存在。
++        # loss=mse:  历史口径, 逐通道平方误差。
++        # loss=partial: Overhaul 口径, 只罚"学生响应低于教师"的通道 —— 被剪死的通道
++        #   响应恒为 0, 用 mse 等于在惩罚剪枝本身。
++        # persist: generator 缓存的 key 口径。epoch=按教师 epoch(历史行为, 每期新建一套
++        #   随机初始化的 generator, 这是"每期起始 3~5x 冲击"的真正来源);
++        #   role=按教师角色(dense/nearest/random), 角色不变则 generator 跨期延续。
++        "mgd": {"mask_ratio": 0.5, "lr": 0.001, "loss": "mse", "persist": "epoch"},
++        # RKD: 只约束样本间距离结构，不要求通道一一对应。
++        "rkd": {"distance": "l2"},
++        # 按压缩进度缩放特征项（progressive 的首个近似；逐 block 版本另做）。
++        # 注意: alpha / schedule 都是乘在特征**损失**上的, 而 target_ratio>0 时全局
++        # 重标定会把任何统一倍数抵消掉(raw 变大 -> scale 同比例变小, 占比恒等于
++        # target_ratio)。要改总强度只能改 target_ratio 本身 —— pulse 就是为此而设。
++        "schedule": {"enabled": False, "mode": "progressive",
++                     "start_sparsity": 0.0, "end_sparsity": 0.15,
++                     "pulse": {"enabled": False, "peak": 1.5, "steps": 100}},
++        # F6 S2H(soft->hard): 与压缩过程本身对齐的蒸馏。同一份潜在权重跑两次前向 ——
++        # soft 侧关掉 fake-quant(`quant_layers.quant_bypass`), hard 侧正常量化 —— 让 hard
++        # 去对齐 soft 的特征。两边同权重、同 BN(eval), 所以落差**只来自量化**; 剪枝造成的
++        # 通道 0 响应两边都有, 不会被当成落差。成本 = 每 every_steps 多两次前向。
++        # cooldown_scale: 冷却期结构冻结, 落差只剩量化, 与"自蒸馏锚"重叠, 按此系数降权。
++        "s2h": {"enabled": False, "every_steps": 20, "target_ratio": 0.05,
++                "cooldown_scale": 0.2, "loss": "mse"},
++        # 多教师特征蒸馏: 用 student-teacher 的 linear CKA 作为教师权重。
++        # floor 保证任何教师都不会被置零; 权重先 softmax 再抬 floor, 最后归一化。
++        "teacher_weight": {
++            "enabled": False,
++            "mode": "cka",               # cka | uniform
++            "temperature": 0.1,          # 越小越集中
++            "floor": 0.05,               # 每个教师的最小权重
++            "ema": 0.9,                  # CKA 权重的滑动平均系数
++            "every_steps": 100,          # 每 N step 重算一次 CKA; 其余 step 复用缓存
++            "log_every_epochs": 1,       # 逐 epoch 写 teacher_signals.jsonl
++        },
++        # 逐 tap 量级归一化: block 级 taps 的原始量级能差 30 倍以上
++        # (layer1 block ~1.0 vs layer3 block ~0.03), 不归一化时全局 target_ratio
++        # 会被浅层独占。开启后每个 tap 先除以自己的 EMA 量级, 贡献相当。
++        # clamp_max: 归一化结果的上限(0=关闭)。除以自身 EMA 是正反馈 —— 表示一坍缩、
++        #   原始量级变小, 除出来的值反而变大, 该 tap 会独占整块预算并加速坍缩。
++        "tap_norm": {"enabled": False, "ema": 0.9, "clamp_max": 0.0,
++                     # ref_floor: 归一化分母(自身 EMA)不低于"该 tap 首次观测值的 ref_floor 倍",
++                     #   0=关闭。分母是唯一会被坍缩带走的量 —— 一旦 tap 表示塌了, EMA 跟着塌,
++                     #   分母变小 -> 归一化值被动放大 -> 更狠地压这个已塌的 tap(自激发)。
++                     #   加下限后, 塌了的 tap 只会拿到更小的权重, 不会反过来抢预算。
++                     "ref_floor": 0.0},
++        # scale_guard: 全局重标定(把特征项钉到 CE×target_ratio)的增长限速。
++        #   每期第一步算一次锚点, 期内固定; 锚点相对上一期最多变 max_growth 倍(0=关闭, 逐步重标定)。
++        #   没有限速时, 任一 tap 坍缩 -> 总原始量级骤降 -> 倍率在期内暴涨 20 倍以上
++        #   (block 臂 ep9: feat_scale 0.0015 -> 0.0346), 剩下的 tap 被超额放大 -> 过冲 -> 再坍缩。
++        "scale_guard": {"max_growth": 0.0},
+     },
+ 
+     # ---------------- 参数层 ----------------
+@@ -101,6 +174,7 @@ DISTILL_DEFAULTS = {
+         "kappa": 1.0,                    # epsilon_lc = epsilon0 * (s_bar/s_lc)^kappa
+         "schedule": "tighten",           # tighten(压缩事件收紧+余弦放开) | constant
+         "anchor": "pre_compression",     # pre_compression | init
++        "eps_floor": 0.0,                # ε 的绝对下限(0=关闭, 防止范数小的层被锁死)
+     },
+ 
+     # ---------------- 压缩事件后的强度缓升 ----------------
+@@ -116,6 +190,12 @@ DISTILL_DEFAULTS = {
+             "p_star": 0.9,               # r_eff 阈值
+             "every_steps": 50,
+         },
++        "probe": {                       # 剪枝结构变更探针: 逐 epoch 记录输出/权重/BN
++            "enabled": False,
++            "every_epochs": 1,
++            "batches": 1,
++            "layers": ["layer1", "layer2", "layer3"],
++        },
+         "jsonl": {                       # 机制体检: 逐 N 步写中间量, 判"机制是否在空转"
+             "enabled": False,
+             "every_steps": 5,
+@@ -128,14 +208,23 @@ ENUMS = {
+     "teacher.source": ["trajectory", "none"],
+     "teacher.hist.coordinate": ["compression", "epoch_even"],
+     "teacher.hist.pick": ["earliest", "mid", "end"],
+-    "teacher.hist.weight": ["ib", "uniform"],
+     "teacher.cf.implement": ["shadow", "none"],
+     "decision.severity": ["light", "mid", "heavy"],
+-    "decision.advantage.mode": ["positive", "signed"],
+-    "decision.ref_kl.views": ["clean", "all"],
+-    "feature.pick": ["fixed", "deviation"],
++    "decision.advantage.mode": ["positive", "signed", "fixed_ref", "hybrid_ref"],
++    "decision.reward.mode": ["binary", "ranked"],
++    "decision.reward.consistency_mode": ["plain", "conjunctive"],
++    "decision.gate.mode": ["hard", "cosine"],
++    "feature.mode": ["chan_kl", "attention", "mgd", "rkd"],
++    "feature.attention.norm": ["l2", "mean"],
++    "feature.attention.loss": ["mse", "smooth_l1"],
++    "feature.rkd.distance": ["l2", "angle"],
++    "feature.mgd.loss": ["mse", "partial"],
++    "feature.mgd.persist": ["epoch", "role"],
++    "feature.s2h.loss": ["mse"],
++    "feature.schedule.mode": ["progressive", "decay"],
+     "feature.divergence": ["forward", "reverse"],
+     "feature.budget": ["uniform", "sensitivity"],
++    "feature.teacher_weight.mode": ["cka", "uniform"],
+     "weight.schedule": ["tighten", "constant"],
+     "weight.anchor": ["pre_compression", "init"],
+ }
+@@ -275,8 +364,12 @@ def validate(cfg):
+         raise DistillConfigError("decision.reward.clean_consistency 应在 [0, 5]")
+     if not (0.0 <= flat["decision.ref_kl.beta"] <= 1.0):
+         raise DistillConfigError("decision.ref_kl.beta 应在 [0, 1]")
++    if not (0.0 < flat["decision.gate.max_sparsity"] <= 1.0):
++        raise DistillConfigError("decision.gate.max_sparsity 应在 (0, 1]")
+     if not (0.0 < flat["weight.epsilon0"] <= 1.0):
+         raise DistillConfigError("weight.epsilon0 应在 (0, 1]")
++    if not (0.0 <= flat.get("weight.eps_floor", 0.0) <= 1.0):
++        raise DistillConfigError("weight.eps_floor 应在 [0, 1]")
+     if flat["weight.kappa"] < 0:
+         raise DistillConfigError("weight.kappa 应 >= 0")
+     if not (0 <= flat["ramp.steps"] <= 200):
+@@ -309,9 +402,30 @@ def validate(cfg):
+                 "该奖励项来自 T_cf 的逐视图认可度; 若要关 T_cf 请把该项置 0")
+ 
+     if flat["feature.enabled"]:
++        if flat["feature.tap_level"] not in ("stage", "block"):
++            raise DistillConfigError("feature.tap_level 只能是 stage 或 block")
+         for t in flat["feature.taps"]:
+-            if t not in VALID_TAPS:
+-                raise DistillConfigError(f"feature.taps 含未知层 '{t}', 可选 {VALID_TAPS}")
++            # taps=["auto"] 时由 tap_level 在 runtime 里按模型结构展开
++            if str(t) == "auto":
++                continue
++            # 允许 stage 级(layer1..4/avg_pool) 与 block 级("layer2.0" 这类子模块路径)
++            _ok = t in VALID_TAPS or re.fullmatch(r"layer\d+\.\d+", str(t)) is not None
++            if not _ok:
++                raise DistillConfigError(
++                    f"feature.taps 含未知层 '{t}', 可选 {VALID_TAPS}、'auto' 或 block 级 'layerN.K'")
++        if flat["feature.attention.p"] <= 0:
++            raise DistillConfigError("feature.attention.p 应 > 0")
++        if not (0.0 <= flat["feature.target_ratio"] <= 1.0):
++            raise DistillConfigError("feature.target_ratio 应在 [0,1]")
++        if not (0.0 <= flat["feature.mgd.mask_ratio"] < 1.0):
++            raise DistillConfigError("feature.mgd.mask_ratio 应在 [0,1)")
++        if flat["feature.mgd.lr"] <= 0:
++            raise DistillConfigError("feature.mgd.lr 应 > 0")
++        if flat["feature.schedule.enabled"]:
++            if not (0.0 <= flat["feature.schedule.start_sparsity"]
++                    < flat["feature.schedule.end_sparsity"] <= 1.0):
++                raise DistillConfigError(
++                    "feature.schedule 需满足 0 <= start_sparsity < end_sparsity <= 1")
+ 
+     # ---- master switch: 子开关开着但总开关关着, 只提醒不报错(便于整块复制)
+     # 注意: 只在 collect_warnings() 里提示, **不得往 cfg 里写**。
+@@ -398,7 +512,7 @@ def summary_lines(cfg):
+     lines.append(
+         f"  教师: T_hist={'on' if t['hist']['enabled'] else 'off'}"
+         f"(K≤{t['hist']['max_count']}, {t['hist']['coordinate']}, "
+-        f"w={t['hist']['weight']}, mid={t['hist']['require_warmup_mid']}) "
++        f"mid={t['hist']['require_warmup_mid']}) "
+         f"T_cf={'on' if t['cf']['enabled'] else 'off'}({t['cf']['implement']})")
+     d = cfg["decision"]
+     if d["enabled"]:
+@@ -413,8 +527,11 @@ def summary_lines(cfg):
+             f"ref_KL={'on' if d['ref_kl']['enabled'] else 'off'}(β={d['ref_kl']['beta']})")
+     f = cfg["feature"]
+     if f["enabled"]:
+-        lines.append(f"  表征: taps={f['taps']} pick={f['pick']} "
+-                     f"{f['divergence']} budget={f['budget']} α={f['alpha']}")
++        lines.append(f"  表征: mode={f['mode']} taps={f['taps']} "
++                     f"{f['divergence']} budget={f['budget']} α={f['alpha']}"
++                     + (f" schedule={f['schedule']['mode']}"
++                        f"[{f['schedule']['start_sparsity']},{f['schedule']['end_sparsity']}]"
++                        if f["schedule"]["enabled"] else ""))
+     w = cfg["weight"]
+     if w["enabled"]:
+         lines.append(f"  参数: ε0={w['epsilon0']} κ={w['kappa']} "
+diff --git a/only_train_once/distillation/runtime.py b/only_train_once/distillation/runtime.py
+index a00b472..ae0740b 100644
+--- a/only_train_once/distillation/runtime.py
++++ b/only_train_once/distillation/runtime.py
+@@ -17,10 +17,12 @@ import math
+ import os
+ 
+ import torch
++import torch.nn as nn
+ import torch.nn.functional as F
+ 
+ from .teachers import TeacherPool
+ from .views import SUPPORTED, make_views, view_diversity
++from ..quantization.quant_layers import quant_bypass
+ 
+ 
+ class _TapCapture:
+@@ -37,14 +39,24 @@ class _TapCapture:
+ 
+     def __init__(self, model, names):
+         self.model = model
+-        self.names = [n for n in names if hasattr(model, self.SPEC.get(n, ("",))[0])]
++        # 除 SPEC 白名单外, 允许任意子模块路径(如 "layer2.0" / "layer3.2"),
++        # 走 named_modules 解析, 默认抓该模块的 output。block 级蒸馏靠这条。
++        mods = dict(model.named_modules())
++        self._resolved = {}
++        for n in names:
++            if n in self.SPEC:
++                attr, kind = self.SPEC[n]
++                if hasattr(model, attr):
++                    self._resolved[n] = (getattr(model, attr), kind)
++            elif n in mods and n != "":
++                self._resolved[n] = (mods[n], "output")
++        self.names = list(self._resolved)
+         self.store = {}
+         self.handles = []
+ 
+     def __enter__(self):
+         for n in self.names:
+-            attr, kind = self.SPEC[n]
+-            mod = getattr(self.model, attr)
++            mod, kind = self._resolved[n]
+             if kind == "output":
+                 h = mod.register_forward_hook(self._mk(n, 0))
+             else:
+@@ -63,6 +75,31 @@ class _TapCapture:
+         self.handles = []
+ 
+ 
++def _group_zscore(x):
++    """组内(dim=1, G 个视图)做 z-score。组内无差异时返回全 0(该路本来就没有组内信号)。"""
++    mu = x.mean(dim=1, keepdim=True)
++    sd = x.std(dim=1, keepdim=True, unbiased=False)
++    return (x - mu) / (sd + 1e-6)
++
++
++def _hybrid_adv(R, r_ref):
++    """退化组的救急参考点: 组内有差异 -> 组内中心化(信号无偏); 组内完全一致 -> 固定参考点。"""
++    mean = R.mean(dim=1, keepdim=True)
++    std = R.std(dim=1, keepdim=True, unbiased=False)
++    return torch.where((std > 1e-6).expand_as(R), R - mean, R - r_ref)
++
++
++def _ranked_reward(score):
++    """组内名次 -> reward = rank/(G-1) ∈ [0,1]; 并列取平均名次。
++    全并列时每项都是 0.5(该组确实没有区分度, 不给假信号)。"""
++    G = score.size(1)
++    if G < 2:
++        return torch.zeros_like(score)
++    less = (score.unsqueeze(2) > score.unsqueeze(1)).float().sum(2)
++    equal = (score.unsqueeze(2) == score.unsqueeze(1)).float().sum(2)
++    return (less + 0.5 * (equal - 1.0)) / float(G - 1)
++
++
+ def _logits(out):
+     return out[0] if isinstance(out, tuple) else out
+ 
+@@ -103,19 +140,74 @@ class DistillRuntime:
+         self._warned = set()
+         self.step = 0
+ 
++        # 特征蒸馏模式。chan_kl 保持历史行为；attention/mgd/rkd 是 11-19 的
++        # 特征层候选。MGD 的 generator 只在训练期存在，不进入模型 state_dict。
++        self._feature_mode = str(cfg["feature"].get("mode", "chan_kl"))
++        self._mgd_gens = {}
++        self._mgd_opts = {}
++        self._mgd_zero = {}                    # partial 空转护栏的连续零计数
++        # 多教师特征权重: CKA softmax + floor。默认关闭, 保持单教师历史行为。
++        tw = (cfg["feature"].get("teacher_weight") or {})
++        self._tw_on = bool(tw.get("enabled"))
++        self._tw_mode = str(tw.get("mode", "cka"))
++        self._tw_tau = max(1e-6, float(tw.get("temperature", 0.1)))
++        self._tw_floor = max(0.01, float(tw.get("floor", 0.05)))
++        self._tw_ema = max(0.0, min(1.0, float(tw.get("ema", 0.9))))
++        self._tw_every = max(1, int(tw.get("every_steps", 100)))
++        self._tw_cache = {}
++        self._tw_ema_scores = {}
++        self._tap_ema = {}                     # 逐 tap 量级归一化(feature.tap_norm)
++        self._tap_ema_init = {}                # 该 tap 首次观测到的原始量级(tap_norm.ref_floor 用)
++        self._feat_scale_anchor = None         # 本期的特征项倍率锚点(scale_guard)
++        self._feat_scale_prev = None           # 上一期的锚点(限制单期增长倍数)
++        # F10 强度脉冲: 剪枝事件(支撑集刚变)之后 N 步内把 target_ratio 抬到 peak 倍。
++        # 记的是事件发生的 step, 不用递减计数, 免得和 ramp 的账混在一起。
++        self._prev_sparsity = None
++        self._pulse_step = None
++        self._s2h_first = True                  # S2H: 首步必算一次(step=0 能被 every 整除)
++        self._tw_epoch = None
++        self._tw_log_every = max(1, int(tw.get("log_every_epochs", 1)))
++        self._tw_signal_path = os.path.join(out_dir, "teacher_signals.jsonl")
++        self._tw_epoch_accum = {}
++
++        # I1 蒸馏课程: 当前剪枝比例由 train.py 每期递进来(compress dict),
++        # 门控只作用于 decision 层。拿不到剪枝比例时**不静默**当成 1.0, 而是记一次警告。
++        g = (cfg["decision"].get("gate") or {})
++        self._gate_on = bool(g.get("enabled"))
++        self._gate_mode = str(g.get("mode", "hard"))
++        self._gate_max = float(g.get("max_sparsity", 0.10))
++        self._sparsity = None
++
+         self.pool = TeacherPool(cfg, model, out_dir, model_name, mode, device,
+                                 model_factory, log=self.log, val_loader=val_loader)
+ 
+         # 特征取点校验: 写成不存在的层名会被 _TapCapture 静默过滤掉, 特征层整项
+         # 就悄悄不生效了(实测 avp_pool 曾与 layer3 等价, 也是同类问题的变体)。
+         if cfg["feature"]["enabled"]:
++            mods = dict(model.named_modules())
++            # taps=["auto"]: 按 feature.tap_level 展开(stage=各 stage 输出, block=每个 BasicBlock)
++            if any(str(t) == "auto" for t in cfg["feature"]["taps"]):
++                level = str(cfg["feature"].get("tap_level", "stage"))
++                if level == "block":
++                    import re as _re
++                    taps = sorted(
++                        (n for n in mods if _re.fullmatch(r"layer\d+\.\d+", n)),
++                        key=lambda n: (int(n.split(".")[0][5:]), int(n.split(".")[1])))
++                else:
++                    taps = [n for n in ("layer1", "layer2", "layer3", "layer4")
++                            if n in mods]
++                if not taps:
++                    raise RuntimeError(
++                        f"feature.taps=auto 但按 tap_level={level!r} 在 {model_name} 上展开为空")
++                cfg["feature"]["taps"] = taps
+             bad = [n for n in cfg["feature"]["taps"]
+-                   if n not in _TapCapture.SPEC
+-                   or not hasattr(model, _TapCapture.SPEC[n][0])]
++                   if not ((n in _TapCapture.SPEC and hasattr(model, _TapCapture.SPEC[n][0]))
++                           or (n not in _TapCapture.SPEC and n in mods))]
+             if bad:
+                 raise RuntimeError(
+                     f"feature.taps 里有当前模型取不到的层: {bad}; "
+-                    f"{model_name} 上可用的是 {sorted(_TapCapture.SPEC)}")
++                    f"{model_name} 上可用的是 {sorted(_TapCapture.SPEC)} 或子模块路径 "
++                    f"(如 layer2.0, 共 {len(mods)} 个模块)")
+ 
+         # 参数层锚点: pre_compression = 挂载时刻(即 joint 段开始的压缩结构)
+         self.anchor = {}
+@@ -126,8 +218,13 @@ class DistillRuntime:
+             # 等于每步 394 次 GPU 同步, 实测 proj 段与 batch 无关地恒定 53 ms/step
+             # (B=128 与 B=256 都是 53 ms)。改成: 锚点侧算一次存成张量, 每步用
+             # _foreach_norm / stack 批量算, 只留一次 .tolist() 取值。
++            _q_keys = ("d_quant", "t_quant", "q_m")
++            # 只把权重类张量纳入 ε-球: d_quant/t_quant/q_m 的范数只有 1e-5~1e0,
++            # 相对约束 ||Δ|| <= ε||w|| 会把它们直接冻死(位宽因此永远掉不下来);
++            # 它们的节奏归 φ/MCSS 管, 不该再套一层投影。
+             self._pairs = [(p, self.anchor[n]) for n, p in model.named_parameters()
+-                           if n in self.anchor and p.numel() > 0]
++                           if n in self.anchor and p.numel() > 0
++                           and not any(k in n for k in _q_keys)]
+             self._anchor_norm_t = torch.stack([a.norm() for _, a in self._pairs])
+             self._anchor_nnz_t = torch.stack(
+                 [torch.count_nonzero(a).double() for _, a in self._pairs])
+@@ -147,6 +244,7 @@ class DistillRuntime:
+         # 机制体检: 每一步(或每 N 步)把各机制的中间量写成 JSONL。
+         # 只看 val acc 分不出"机制在空转"和"机制在起作用但被压缩拖住",
+         # 组内退化率 / 优势分布 / 逐层偏离量这些量才是判据。
++        # 组内退化率 / 优势分布 / 逐层偏离量这些量才是判据。
+         j = (cfg.get("diagnostics") or {}).get("jsonl") or {}
+         self._jsonl_on = bool(j.get("enabled"))
+         self._jsonl_every = max(1, int(j.get("every_steps", 5)))
+@@ -165,14 +263,90 @@ class DistillRuntime:
+             self.ref_on = cfg["decision"]["ref_kl"]["enabled"]
+ 
+         self.log("DISTILL", f"运行时就绪: decision={cfg['decision']['enabled']} "
+-                            f"feature={self.feature_on} weight={cfg['weight']['enabled']} "
++                            f"feature={self.feature_on}({self._feature_mode}) "
++                            f"weight={cfg['weight']['enabled']} "
+                             f"| {self.pool.describe()}")
+ 
++    def set_epoch(self, epoch):
++        """每个 epoch 开始前调用: dynamic 教师池刷新到上一 epoch 的快照。"""
++        self._tw_epoch = int(epoch)
++        self.pool.refresh(self._tw_epoch)
++        # scale_guard: 每期重新算一次倍率锚点(期内固定), 见 _feature_loss_v2
++        self._feat_scale_anchor = None
++
++    def _teacher_type(self, ep):
++        if self.pool._dense is not None and ep == self.pool._dense[0]:
++            return "dense"
++        if self.pool._dense is not None:
++            others = [e for e, _ in self.pool.hist if e != self.pool._dense[0]]
++            if others:
++                return "nearest" if ep == max(others) else "random"
++        return "hist"
++
++    def _record_tw(self, ep, cka, weight, tap_losses):
++        if not self._tw_on:
++            return
++        epoch = self._tw_epoch or 0
++        d = self._tw_epoch_accum.setdefault(epoch, {"n": 0, "teachers": {}})
++        d["n"] += 1
++        t = d["teachers"].setdefault(ep, {
++            "cka": [], "weight": [], "loss": {}})
++        t["cka"].append(float(cka))
++        t["weight"].append(float(weight))
++        for name, value in tap_losses.items():
++            t["loss"].setdefault(name, []).append(float(value))
++
++    def flush_teacher_signals(self, epoch, student_acc=None, sparsity=None,
++                              val_acc=None):
++        """把当前 epoch 的 CKA/权重/逐 tap 特征损失写成一行 JSONL。"""
++        if not self._tw_on:
++            return
++        d = self._tw_epoch_accum.pop(int(epoch), None)
++        if not d or d["n"] <= 0:
++            return
++        if int(epoch) % self._tw_log_every != 0:
++            return
++        rows = []
++        for ep, t in sorted(d["teachers"].items(), key=lambda kv: kv[0]):
++            cka = sum(t["cka"]) / max(len(t["cka"]), 1)
++            w = sum(t["weight"]) / max(len(t["weight"]), 1)
++            losses = {k: sum(v) / max(len(v), 1) for k, v in t["loss"].items()}
++            rows.append({
++                "epoch": int(epoch),
++                "sparsity": None if sparsity is None else round(float(sparsity), 6),
++                "student_acc": None if student_acc is None else round(float(student_acc), 6),
++                "val_acc": None if val_acc is None else round(float(val_acc), 6),
++                "teacher_epoch": int(ep),
++                "teacher_type": self._teacher_type(ep),
++                "teacher_acc": None,
++                "teacher_gap": None,
++                "cka_mean": round(cka, 6),
++                "weight": round(w, 6),
++                "feature_loss": {k: round(v, 8) for k, v in losses.items()},
++            })
++        os.makedirs(os.path.dirname(self._tw_signal_path), exist_ok=True)
++        with open(self._tw_signal_path, "a", encoding="utf-8") as fh:
++            for row in rows:
++                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
++
+     # ================= 三项损失 =================
+-    def extra_loss(self, X, y, clean_logits):
++    def extra_loss(self, X, y, clean_logits, compress=None, phase=None):
+         """返回 (总计损失, 统计字典)。没有任何机制生效时返回 (None, {})。"""
+         total = None
+         stats = {}
++        if compress is not None:
++            try:
++                _sp = float(compress.get("sparsity"))
++            except (TypeError, ValueError, AttributeError):
++                _sp = None
++            # 剪枝事件探测: 剪枝比例由 train.py 每期递一次, 期内恒定, 所以"变大"
++            # 就是"这一期刚剪过"。只用于 F10 的强度脉冲, 不改其它机制的行为。
++            if _sp is not None and self._prev_sparsity is not None \
++                    and _sp > self._prev_sparsity + 1e-9:
++                self._pulse_step = self.step
++            if _sp is not None:
++                self._prev_sparsity = _sp
++            self._sparsity = _sp
+ 
+         if self.cfg["decision"]["enabled"]:
+             dec, dstats = self._decision_loss(X, y, clean_logits)
+@@ -180,12 +354,35 @@ class DistillRuntime:
+             if dec is not None:
+                 total = dec if total is None else total + dec
+ 
++        # F7: EMA 教师每步跟一次(在本步的教师前向之前更新, 教师看到的是上一步的 EMA)
++        if self.pool is not None:
++            self.pool.step_ema(self.step)
++
+         if self.feature_on:
+-            feat, fstats = self._feature_loss(X)
++            ce_ref = None
++            tr = float(self.cfg["feature"].get("target_ratio", 0.0) or 0.0)
++            if tr > 0:
++                with torch.no_grad():
++                    ce_ref = float(self.criterion(clean_logits, y).detach())
++            feat, fstats = self._feature_loss(X, ce_ref=ce_ref)
+             stats.update(fstats)
+             if feat is not None:
+                 total = feat if total is None else total + feat
+ 
++        # F6 S2H: soft(关量化) -> hard(量化) 的自身一致性。与"教师"无关, 所以不依赖
++        # T_hist, 也不受教师准入影响; 每 every_steps 一次(两次前向的成本)。
++        _s2h = (self.cfg["feature"].get("s2h") or {})
++        if _s2h.get("enabled") and self.feature_on:
++            _every = max(1, int(_s2h.get("every_steps", 20)))
++            if self.step % _every == 0 or self._s2h_first:
++                self._s2h_first = False
++                with torch.no_grad():
++                    _ce = float(self.criterion(clean_logits, y).detach())
++                s2h, sstats = self._s2h_loss(X, _ce, phase)
++                stats.update(sstats)
++                if s2h is not None:
++                    total = s2h if total is None else total + s2h
++
+         # 视图的随机种子跟着 step 走: 种子恒定时每步生成的是同一批视图,
+         # 组内多样性会退化成"只有一张图", 优势也跟着退化。
+         self.step += 1
+@@ -199,6 +396,20 @@ class DistillRuntime:
+             self._ramp_left -= 1
+         return total, stats
+ 
++    def _gate_scale(self):
++        """I1: 按压缩进度缩放蒸馏强度; 未开或拿不到剪枝比例时恒 1.0。"""
++        if not self._gate_on:
++            return 1.0
++        if self._sparsity is None:
++            self._warn_once("gate_nostate",
++                            "decision.gate.enabled=true 但拿不到当前剪枝比例 -> 门控按 1.0 处理")
++            return 1.0
++        s = float(self._sparsity)
++        mx = max(self._gate_max, 1e-6)
++        if self._gate_mode == "hard":
++            return 0.0 if s >= mx else 1.0
++        return max(0.0, 1.0 - s / mx)
++
+     def _ramp_scale(self):
+         """当前蒸馏强度系数; 非事件期恒 1.0。"""
+         if self.ramp_steps <= 0 or self._ramp_left <= 0:
+@@ -250,33 +461,99 @@ class DistillRuntime:
+         else:
+             pred_cf_all = None
+ 
+-        rewards = []
++        corr, t_ag, k_ag = [], [], []
+         logps = []
++        # M2 / ConsistRoll(arXiv 2606.29812): 一致性奖励必须是"同判 ∧ 两边都判对"的合取。
++        # plain 口径下 1[与干净视图同判] 在"干净视图也错"时会白送奖励,
++        # 于是"一致地错"构成退化最优; conjunctive 把这一支门控掉。
++        conj_consistency = str(rw.get("consistency_mode", "plain")) == "conjunctive"
++        clean_right = (clean_pred == y)
+         for gi in range(G):
+             out_s = out_all[gi]
++            pred_s = out_s.argmax(1)
+             logps.append(F.log_softmax(out_s, dim=1).gather(
+                 1, y.view(-1, 1)).squeeze(1))
+-            r = torch.zeros_like(y, dtype=torch.float32)
+-            if rw["correctness"]:
+-                r = r + (out_s.argmax(1) == y).float()
++            corr.append((pred_s == y).float().detach())
+             if pred_cf_all is not None:
+-                r = r + rw["teacher_agreement"] * (out_s.argmax(1) == pred_cf_all[gi]).float()
++                t_ag.append((pred_s == pred_cf_all[gi]).float().detach())
+             if rw["clean_consistency"] > 0:
+-                r = r + rw["clean_consistency"] * (out_s.argmax(1) == clean_pred).float()
+-            rewards.append(r.detach())
++                same = (pred_s == clean_pred).float()
++                if conj_consistency:
++                    both_right = ((pred_s == y) & clean_right).float()
++                    same = same * both_right
++                k_ag.append(same.detach())
++
++        C = torch.stack(corr, dim=1)                        # [B, G] 判对 0/1
++        T = torch.stack(t_ag, dim=1) if t_ag else None       # 与教师影子一致
++        K = torch.stack(k_ag, dim=1) if k_ag else None       # 与干净视图一致
++        rw_mode = str(rw.get("mode", "binary"))
++        decouple = bool(d["advantage"].get("decouple_norm", False))
+ 
+-        R = torch.stack(rewards, dim=1)                     # [B, G]
+-        adv = R - R.mean(dim=1, keepdim=True)
++        # 两路口径拼 R:
++        #   binary  —— 旧行为: w×0/1 直接相加
++        #   decouple —— E2/GDPO: 每路先在组内做 z-score 再加权。直接加权求和后统一
++        #               归一化时, 三路高度相关的组合会塌成同一个 advantage 值
++        #               (GDPO, NVIDIA ICML'26: 信号分辨率被吃掉, 严重时训崩)
++        if decouple:
++            R = torch.zeros_like(C)
++            if rw["correctness"]:
++                R = R + _group_zscore(C)
++            if T is not None:
++                R = R + float(rw["teacher_agreement"]) * _group_zscore(T)
++            if K is not None:
++                R = R + float(rw["clean_consistency"]) * _group_zscore(K)
++        else:
++            R = torch.zeros_like(C)
++            if rw["correctness"]:
++                R = R + C
++            if T is not None:
++                R = R + float(rw["teacher_agreement"]) * T
++            if K is not None:
++                R = R + float(rw["clean_consistency"]) * K
++
++        # E3: 排序式 reward —— 用加权综合分在组内排名, reward = rank/(G-1) ∈ [0,1]
++        # (Dr. Seg: 视觉感知任务需要"细粒度、稳定"的 reward, 二值对错分辨率不够)
++        rank_score = R
++        if rw_mode == "ranked":
++            R = _ranked_reward(rank_score)
++
++        adv_mode = d["advantage"]["mode"]
++        if adv_mode in ("fixed_ref", "hybrid_ref"):
++            # 二值 reward + 组内中心化会让"全对/全错组"的 advantage 恒为 0
++            # (gradient starvation, arXiv 2605.07689: 实测 group size=4 时
++            # 退化率 0.69, 且真实退化率总是高于 i.i.d. Bernoulli 预测)。
++            # fixed_ref 换成"固定参考"、不做组内减均值: 全对组拿到正优势,
++            # 全错组拿到负优势, 每一组都有梯度。参考点取理论最大奖励的一半,
++            # 使正负对称, 且与 r_mean 的实际尺度无关。
++            if rw_mode == "ranked":
++                r_ref = 0.5          # ranked 的取值范围本来就是 [0, 1]
++            elif decouple:
++                r_ref = 0.0          # 每路已组内中心化, 参考点自然是 0
++            else:
++                r_max = 1.0 * float(rw["correctness"]) + float(rw["teacher_agreement"]) + float(rw["clean_consistency"])
++                r_ref = 0.5 * r_max
++            if adv_mode == "hybrid_ref":
++                # 纯 fixed_ref 有个致命前提: 它假定组内平均 reward 接近 r_max/2(这里是 1.25)。
++                # 实测 r_mean 只有 0.4~0.7, 于是 adv 均值 -0.5 上下, 80%+ 的视图被判成负样本,
++                # 决策损失整体去压 logp(y) —— 11-19 的 E1 就是这样 3 期掉到 0.15(随机水平)。
++                # hybrid: 组内有差异 -> 组内中心化(信号无偏, 与 positive 模式同源);
++                #        组内完全一致(退化组, 梯度饥饿真正发生的地方) -> 才用固定参考点。
++                adv = _hybrid_adv(R, r_ref)
++            else:
++                # 纯固定参考: 仅在 r_mean 确实接近 r_max/2 的场合可用, 否则会全员负优势
++                adv = R - r_ref
++        else:
++            adv = R - R.mean(dim=1, keepdim=True)
+         if d["advantage"]["normalize_std"]:
+             adv = adv / (R.std(dim=1, keepdim=True) + 1e-6)
+ 
+         LP = torch.stack(logps, dim=1)                      # [B, G]
+-        if d["advantage"]["mode"] == "positive":
++        if adv_mode == "positive":
+             # §23 的最终形式: 只对正优势项加权, 等价于 -\frac1{|P|}\sum (A_i)_+\log p
+             w = F.relu(adv)
+         else:
+             w = adv
+-        denom = torch.clamp((w > 0).sum(), min=1) if d["advantage"]["mode"] == "positive" \
++        denom = torch.clamp((w > 0).sum(), min=1) if adv_mode == "positive" \
+             else w.numel()
+         dec = -(w * LP).sum() / denom
+ 
+@@ -289,9 +566,17 @@ class DistillRuntime:
+             # 这两项直接回答 GRPO 在这一步是不是在空转。
+             "D_group": float((R.min(dim=1).values == R.max(dim=1).values).float().mean()),
+             "adv_std": float(adv.std()) if adv.numel() > 1 else 0.0,
++            "adv_mean": float(adv.mean()),
+             "adv_zero": float((adv.abs() < 1e-9).float().mean()),
+             "r_std": float(R.std(dim=1).mean()),
++            # E4 的前置统计: 全对组/全错组的占比(全错组多才值得上教师路由)
++            "all_right": float((C.min(dim=1).values > 0.5).float().mean()),
++            "all_wrong": float((C.max(dim=1).values < 0.5).float().mean()),
+         }
++        if rw_mode == "ranked":
++            # 排到第一的视图本身判对了吗(排序质量, 不是最终精度)
++            _ti = rank_score.argmax(dim=1).view(-1, 1)
++            stats["top1_acc"] = float(C.gather(1, _ti).mean())
+ 
+         if self.ref_on and self.cfg["decision"]["ref_kl"]["beta"] > 0:
+             beta = self.cfg["decision"]["ref_kl"]["beta"]
+@@ -304,10 +589,413 @@ class DistillRuntime:
+                           log_target=True, reduction="batchmean")
+             dec = dec + beta * kl
+             stats["ref_kl"] = float(kl.detach())
++
++        # I1 蒸馏课程: 重压缩阶段把 decision 层整体按进度缩放/关掉。
++        # 依据: 实测蒸馏峰值都在 spars<=0.06, 崩盘起点在 0.09~0.16, 而无蒸馏的 C0
++        # 跑满 0.2991 仍稳 —— 说明后段的蒸馏不是"帮助恢复"而是"持续施压"。
++        gate = self._gate_scale()
++        if gate != 1.0:
++            dec = dec * gate
++            stats["gate"] = gate
++            stats["gate_spars"] = -1.0 if self._sparsity is None else float(self._sparsity)
+         return dec, stats
+ 
+-    # ---- 表征层: 逐层特征 KL ----
+-    def _feature_loss(self, X):
++    # ---- 表征层: 特征蒸馏（chan_kl / attention / mgd / rkd） ----
++    def _feature_loss(self, X, ce_ref=None):
++        mode = self._feature_mode
++        if mode == "chan_kl":
++            return self._feature_loss_chan_kl(X)
++        return self._feature_loss_v2(X, mode, ce_ref=ce_ref)
++
++    def _s2h_loss(self, X, ce_ref, phase=None):
++        """F6: soft(关 fake-quant) -> hard(量化) 的特征一致性。
++
++        两侧用的是**同一份潜在权重**(quant_layers 的 forward 里现算 fake-quant,
++        self.weight 存的是全精度潜伏值), 且都在 _bn_eval 下 -> 落差只来自量化;
++        剪枝置零的通道两侧都为 0, 不会被当成落差去"补 0"。
++        """
++        s = self.cfg["feature"].get("s2h") or {}
++        names = list(self.cfg["feature"]["taps"])
++        soft, hard = {}, {}
++        with _bn_eval(self.model):
++            taps_s = _TapCapture(self.model, names)
++            with torch.no_grad(), quant_bypass(), taps_s:
++                _logits(self.model(X))
++            soft = dict(taps_s.store)
++            taps_h = _TapCapture(self.model, names)
++            with taps_h:
++                _logits(self.model(X))
++            hard = dict(taps_h.store)
++        common = [n for n in names if n in soft and n in hard]
++        if not common:
++            self._warn_once("s2h_no_tap", f"s2h: taps={names} 取不到, 跳过")
++            return None, {}
++        loss, per = None, {}
++        for n in common:
++            fs = soft[n].detach()
++            fh = hard[n]
++            if fs.dim() != 4 or fh.dim() != 4:
++                continue
++            if fs.shape[1] != fh.shape[1]:
++                self._warn_once("s2h_ch", f"s2h: {n} 通道 {fs.shape[1]} vs {fh.shape[1]}, 跳过")
++                continue
++            if fs.shape[-2:] != fh.shape[-2:]:
++                fs = F.interpolate(fs, size=fh.shape[-2:], mode="bilinear",
++                                   align_corners=False)
++            term = F.mse_loss(fh, fs)
++            loss = term if loss is None else loss + term
++            per[n] = float(term.detach())
++        if loss is None:
++            return None, {}
++        st = {f"s2h_{k}": v for k, v in per.items()}
++        tr = float(s.get("target_ratio", 0.0) or 0.0)
++        if phase == "cooldown":
++            # 冷却期结构冻结, 落差只剩量化, 与"自蒸馏锚"高度重叠, 按系数降权。
++            tr *= float(s.get("cooldown_scale", 1.0))
++        if tr > 0 and ce_ref is not None:
++            raw = float(loss.detach())
++            scale = min(1000.0, tr * float(ce_ref) / (raw + 1e-8))
++            loss = loss * scale
++            st["s2h_scale"] = scale
++            st["s2h_ratio"] = raw * scale / (float(ce_ref) + 1e-8)
++        return loss, st
++
++    def _feature_schedule(self):
++        """按全局剪枝比例缩放特征项；返回 [0,1]。"""
++        s = (self.cfg["feature"].get("schedule") or {})
++        if not s.get("enabled") or self._sparsity is None:
++            return 1.0
++        a = float(s.get("start_sparsity", 0.0))
++        b = float(s.get("end_sparsity", 1.0))
++        if b <= a:
++            return 1.0
++        t = max(0.0, min(1.0, (float(self._sparsity) - a) / (b - a)))
++        return t if s.get("mode") == "progressive" else (1.0 - t)
++
++    def _pulse_scale(self):
++        """F10: 剪枝事件后 N 步的强度脉冲, 返回乘在 target_ratio 上的倍数。
++
++        为什么乘在 target_ratio 而不是乘在 loss 上: target_ratio>0 时 runtime 会把
++        特征项整体重标定到 target_ratio*CE, 任何作用在 loss 上的统一倍数(raw 变大)
++        都会被 scale 同比例抵消(实测 stage 级 schedule 3.3x 完全无效就是这个原因)。
++        只有直接改 target_ratio 才真的改总强度。
++        """
++        p = ((self.cfg["feature"].get("schedule") or {}).get("pulse") or {})
++        if not p.get("enabled") or self._pulse_step is None:
++            return 1.0
++        peak = float(p.get("peak", 1.5))
++        steps = int(p.get("steps", 100))
++        if steps <= 0 or peak <= 1.0:
++            return 1.0
++        left = steps - (self.step - self._pulse_step)
++        if left <= 0:
++            return 1.0
++        return 1.0 + (peak - 1.0) * (left / float(steps))
++
++    @staticmethod
++    def _cka(fs, ft):
++        """linear CKA；对通道数不同也成立。空间不一致时先把教师插值到学生尺寸。"""
++        if fs.dim() != 4 or ft.dim() != 4:
++            return 0.0
++        if fs.shape[-2:] != ft.shape[-2:]:
++            ft = F.interpolate(ft, size=fs.shape[-2:], mode="bilinear",
++                               align_corners=False)
++        xs = fs.permute(0, 2, 3, 1).reshape(-1, fs.shape[1]).float()
++        xt = ft.permute(0, 2, 3, 1).reshape(-1, ft.shape[1]).float()
++        xs = xs - xs.mean(dim=0, keepdim=True)
++        xt = xt - xt.mean(dim=0, keepdim=True)
++        gx = xs.t() @ xs
++        gt = xt.t() @ xt
++        cross = xt.t() @ xs
++        denom = gx.norm() * gt.norm()
++        return float((cross.norm() ** 2 / (denom + 1e-8)).clamp(0.0, 1.0))
++
++    def _teacher_weights(self, scores, eps):
++        """CKA -> softmax -> floor -> 归一化。任何合法教师都不置零。"""
++        n = len(scores)
++        if n <= 1:
++            return [1.0]
++        floor = min(self._tw_floor, 0.99 / n)
++        if self._tw_mode == "uniform":
++            base = [1.0 / n] * n
++        else:
++            s = torch.tensor(scores, dtype=torch.float32, device=self.device)
++            base = F.softmax(s / self._tw_tau, dim=0).tolist()
++        # 先给每个教师 floor, 再把剩余质量按 softmax 分配; 这样归一化后
++        # 仍保证 w_i >= floor, 不会被归一化压到 floor 以下。
++        w = [floor + (1.0 - n * floor) * float(x) for x in base]
++        total = sum(w)
++        return [x / total for x in w]
++
++    def _tw_score(self, ep, fs, ft):
++        """按 every_steps 更新 CKA 的 EMA; 其它 step 复用缓存。"""
++        if self.step % self._tw_every == 0 or ep not in self._tw_cache:
++            raw = self._cka(fs, ft)
++            prev = self._tw_ema_scores.get(ep)
++            if prev is None:
++                cur = raw
++            else:
++                cur = self._tw_ema * prev + (1.0 - self._tw_ema) * raw
++            self._tw_ema_scores[ep] = cur
++            self._tw_cache = dict(self._tw_ema_scores)
++        return float(self._tw_cache.get(ep, 0.0))
++
++    def _feature_loss_v2(self, X, mode, ce_ref=None):
++        """attention / mgd / rkd 的共用前向与逐层分支。"""
++        f = self.cfg["feature"]
++        names = list(f["taps"])
++        taps_s = _TapCapture(self.model, names)
++        with _bn_eval(self.model), taps_s:
++            _logits(self.model(X))
++        feats_s = dict(taps_s.store)
++
++        # 单教师 = 历史行为; 多教师 = teacher_weight.enabled。
++        if self._tw_on and self.pool.hist:
++            teachers = list(self.pool.hist)
++        else:
++            teachers = [(None, self.pool.primary_hist())]
++        teacher_feats = []
++        for ep, t in teachers:
++            taps_t = _TapCapture(t, names)
++            with torch.no_grad(), _bn_eval(t), taps_t:
++                _logits(t(X))
++            teacher_feats.append((ep, dict(taps_t.store)))
++
++        common = [n for n in names
++                  if n in feats_s and all(n in ft for _, ft in teacher_feats)]
++        if not common:
++            self._warn_once("no_tap", f"taps={names} 在模型与教师上取不到, 特征层跳过")
++            return None, {}
++
++        sched = self._feature_schedule()
++        loss = None
++        per = {}
++        for n in common:
++            fs = feats_s[n]
++            if fs.dim() != 4:
++                self._warn_once(f"bad_dim_{n}",
++                                f"tap '{n}' 维度 {tuple(fs.shape)} 不是 4D, 当前 {mode} 跳过")
++                continue
++            scores, terms, losses_by_ep = [], [], {}
++            for ep, feats_t in teacher_feats:
++                ft = feats_t[n].detach()
++                if ft.dim() != 4:
++                    continue
++                if mode == "attention":
++                    term = self._attention_loss(fs, ft, f["attention"])
++                elif mode == "mgd":
++                    term = self._mgd_loss(n, fs, ft, f["mgd"],
++                                          key_suffix=str(ep),
++                                          role=self._mgd_role(ep))
++                elif mode == "rkd":
++                    term = self._rkd_loss(fs, ft, f["rkd"])
++                else:
++                    raise RuntimeError(f"未知 feature.mode={mode!r}")
++                if term is None:
++                    continue
++                scores.append(self._tw_score(ep, fs.detach(), ft)
++                              if self._tw_on else 0.0)
++                terms.append(term)
++                losses_by_ep[ep] = float(term.detach())
++            if not terms:
++                continue
++            ws = self._teacher_weights(scores, [ep for ep, _ in teacher_feats])
++            weighted = sum(w * term for w, term in zip(ws, terms))
++            tw = self._tap_weight(n, f["budget"])
++            weighted = f["alpha"] * tw * sched * weighted
++            # 逐 tap 量级归一化: 各 tap 原始量级差 30 倍以上时, 后者会被全局
++            # target_ratio 按量级独占, 等于只蒸浅层。除以自己的 EMA 量级后每个 tap 贡献相当。
++            tn = f.get("tap_norm") or {}
++            if tn.get("enabled", False):
++                _ema = float(tn.get("ema", 0.9))
++                _cur = float(weighted.detach())
++                _prev = self._tap_ema.get(n)
++                _ref = _cur if _prev is None else _ema * _prev + (1.0 - _ema) * _cur
++                self._tap_ema[n] = _ref
++                _init = self._tap_ema_init.setdefault(n, _cur)
++                # ref_floor: 分母不低于首值的 ref_floor 倍。否则 tap 表示一塌, 分母跟着塌,
++                # 归一化值被动放大, 该 tap 反过来抢整块预算并把坍缩锁死(自激发)。
++                _floor = float(tn.get("ref_floor", 0.0) or 0.0)
++                if _floor > 0 and _init > 0:
++                    _ref = max(_ref, _floor * _init)
++                weighted = weighted / (_ref + 1e-8)
++                # 除以自身 EMA 是正反馈: 表示一坍缩 -> 原始量级变小 -> 归一化值反而变大
++                # -> 更强的梯度 -> 继续坍缩(block 臂 ep9 的 feat_layer3.0=0.1777 即是此路)。
++                # clamp_max 给归一化值加上限, 0=关闭(保持历史行为)。
++                _cap = float(tn.get("clamp_max", 0.0) or 0.0)
++                if _cap > 0:
++                    weighted = torch.clamp(weighted, max=_cap)
++            loss = weighted if loss is None else loss + weighted
++            per[n] = float(weighted.detach())
++            for (ep, _), cka, w in zip(teacher_feats, scores, ws):
++                self._record_tw(ep, cka, w, {n: losses_by_ep.get(ep, 0.0)})
++
++        fstats = {f"feat_{k}": v for k, v in per.items()}
++        # 强度脉冲(F10)只能改 target_ratio 本身: 乘在 loss 上会被下面的 scale 抵消。
++        pulse = self._pulse_scale()
++        tr = float(f.get("target_ratio", 0.0) or 0.0) * pulse
++        if tr > 0 and ce_ref is not None and loss is not None:
++            raw = float(loss.detach())
++            want = min(1000.0, tr * float(ce_ref) / (raw + 1e-8))
++            # scale_guard: 期内固定倍率(每期首步定锚), 跨期增长不超过 max_growth 倍。
++            # 不限速时, 任一 tap 坍缩 -> 总原始量级骤降 -> 倍率在期内暴涨 20 倍以上,
++            # 剩下的 tap 被超额放大 -> 过冲 -> 再坍缩(block 臂 ep9 的 0.0015 -> 0.0346)。
++            _mg = float((f.get("scale_guard") or {}).get("max_growth", 0.0) or 0.0)
++            if _mg > 0:
++                if self._feat_scale_anchor is None:
++                    _prev_s = self._feat_scale_prev
++                    self._feat_scale_anchor = (want if _prev_s is None
++                                               else min(max(want, _prev_s / _mg), _prev_s * _mg))
++                    self._feat_scale_prev = self._feat_scale_anchor
++                    if pulse != 1.0:
++                        self._warn_once("scale_guard+pulse",
++                                        "scale_guard 开启时 pulse 会被期首锚点吸收, pulse 实际失效")
++                scale = self._feat_scale_anchor
++                fstats["feat_scale_want"] = want
++            else:
++                scale = want
++            loss = loss * scale
++            fstats["feat_scale"] = scale
++            fstats["feat_ratio"] = raw * scale / (float(ce_ref) + 1e-8)
++            if pulse != 1.0:
++                fstats["feat_pulse"] = pulse
++        return loss, fstats
++
++    def _attention_loss(self, fs, ft, cfg):
++        """空间 attention：通道维聚合 -> 每样本归一化 -> MSE。"""
++        a = cfg["attention"] if "attention" in cfg else cfg
++        p = float(a.get("p", 2.0))
++        norm = str(a.get("norm", "l2"))
++        loss_type = str(a.get("loss", "mse"))
++
++        def _map(x):
++            m = x.abs().pow(p).sum(dim=1, keepdim=True)   # [B,1,H,W]
++            if m.shape[-2:] != fs.shape[-2:]:
++                m = F.interpolate(m, size=fs.shape[-2:], mode="bilinear",
++                                  align_corners=False)
++            if norm == "mean":
++                m = m / (m.mean(dim=(1, 2, 3), keepdim=True) + 1e-8)
++            else:
++                m = m / (m.flatten(1).norm(dim=1).view(-1, 1, 1, 1) + 1e-8)
++            return m
++
++        ms = _map(fs)
++        with torch.no_grad():
++            mt = _map(ft)
++            if mt.shape[-2:] != ms.shape[-2:]:
++                mt = F.interpolate(mt, size=ms.shape[-2:], mode="bilinear",
++                                   align_corners=False)
++        if loss_type == "smooth_l1":
++            return F.smooth_l1_loss(ms, mt)
++        return F.mse_loss(ms, mt)
++
++    def _mgd_role(self, ep):
++        """教师的角色名, 用作 generator 的稳定 key(dense 不变, nearest/random 每期换)。"""
++        if ep is None:
++            return "solo"
++        try:
++            return str(self._teacher_type(ep))
++        except Exception:
++            return "hist"
++
++    @staticmethod
++    def _mgd_mse(pred, target, loss):
++        """MGD 的重建误差。partial = 只罚"学生响应低于教师"的通道。
++
++        用 mse 时被剪死的通道(学生恒 0、教师有值)会被持续惩罚, 等于在惩罚剪枝本身;
++        partial 只保留 max(0, t - s) 的部分, 剪枝造成的 0 响应不再产生梯度。
++        """
++        if loss == "partial":
++            return F.mse_loss(torch.clamp(target - pred, min=0.0),
++                              torch.zeros_like(target))
++        return F.mse_loss(pred, target)
++
++    def _mgd_loss(self, name, fs, ft, cfg, key_suffix="", role=None):
++        """MGD：遮住学生特征，用训练期 generator 重建教师完整特征。"""
++        c = int(fs.shape[1])
++        tc = int(ft.shape[1])
++        if fs.shape[-2:] != ft.shape[-2:]:
++            ft = F.interpolate(ft, size=fs.shape[-2:], mode="bilinear",
++                               align_corners=False)
++        persist = str(cfg.get("persist", "epoch"))
++        loss_type = str(cfg.get("loss", "mse"))
++        # persist=epoch(历史行为): generator 绑教师 epoch, nearest/random 每期一换
++        #   就等于每期新建一套随机初始化的 generator -> 每期开头 raw loss 甩 3~5 倍。
++        # persist=role: 绑教师角色, 角色不变则 generator 跨期延续, 冲击消失, 且
++        #   _mgd_gens 不再随 epoch 无限增长(旧实现在 60 期里攒到 3*60*taps 个)。
++        suffix = str(key_suffix) if persist == "epoch" else str(role or key_suffix)
++        key = (name, c, tc, fs.shape[-2], fs.shape[-1], fs.device, suffix)
++        gen = self._mgd_gens.get(key)
++        if gen is None:
++            layers = [
++                nn.Conv2d(c, c, 3, padding=1),
++                nn.ReLU(inplace=True),
++                nn.Conv2d(c, c, 3, padding=1),
++            ]
++            if tc != c:
++                # 结构化剪枝后 teacher/student 通道数不同: 末尾加 1x1 适配,
++                # 否则 MSE 的两个张量通道数对不上。
++                layers.append(nn.Conv2d(c, tc, 1))
++            gen = nn.Sequential(*layers).to(fs.device)
++            self._mgd_gens[key] = gen
++            self._mgd_opts[key] = torch.optim.Adam(gen.parameters(), lr=float(cfg["lr"]))
++            self.log("DISTILL", f"MGD generator 初始化: {name} C={c}->{tc} "
++                                f"HxW={tuple(fs.shape[-2:])} key={suffix} "
++                                f"loss={loss_type} persist={persist}")
++        ratio = float(cfg["mask_ratio"])
++        mask = (torch.rand_like(fs) >= ratio).float()
++        # 先只更新 generator（学生特征 detach），再把 generator 放回学生图里，
++        # 避免同一次 backward 同时累计学生和 generator 的梯度。
++        s_det = fs.detach() * mask
++        rec_det = gen(s_det)
++        # generator 恒用原始 MSE: 它要学的是"重建教师", 与方向无关。若这里也用 partial,
++        # 一旦随机初始化让重建值整体高于教师, g_loss 恒为 0 -> 生成器不更新 -> 重建值
++        # 继续高于教师 -> 学生项也恒 0。实测(F9 首跑 ep1 step0/100/200/300):
++        # feat_layer2=feat_layer3=0.0000, feat_scale 撞 1000 上限, 特征项整段空转。
++        # 所以 partial 只作用在学生项。
++        g_loss = F.mse_loss(rec_det, ft)
++        opt = self._mgd_opts[key]
++        opt.zero_grad(set_to_none=True)
++        g_loss.backward()
++        opt.step()
++        rec = gen(fs * mask)
++        out = self._mgd_mse(rec, ft, loss_type)
++        if loss_type == "partial":
++            # 空转护栏: 学生项恒 0 时这条臂等于没有特征蒸馏, 不能按"有效"记。
++            zk = (name, suffix)
++            if float(out.detach()) < 1e-6:
++                cnt = self._mgd_zero.get(zk, 0) + 1
++                self._mgd_zero[zk] = cnt
++                if cnt == 50:
++                    self.log("DISTILL",
++                             f"MGD partial 在学生项连续 50 步为 0 ({name}): "
++                             "重建值整体高于教师, 特征项空转, 本臂不能按'有效'记")
++            else:
++                self._mgd_zero[zk] = 0
++        return out
++
++    def _rkd_loss(self, fs, ft, cfg):
++        """RKD：只匹配样本间距离/角度，天然不要求通道数一致。"""
++        b = fs.shape[0]
++        if b < 2:
++            self._warn_once("rkd_b1", "RKD 需要 batch>=2，当前跳过")
++            return None
++        vs = fs.flatten(1)
++        vt = ft.flatten(1)
++        vs = F.normalize(vs, dim=1)
++        vt = F.normalize(vt, dim=1)
++        if cfg.get("distance") == "angle":
++            ss = vs @ vs.t()
++            tt = vt @ vt.t()
++            return F.smooth_l1_loss(ss, tt.detach())
++        ds = torch.cdist(vs, vs)
++        dt = torch.cdist(vt, vt)
++        # 用 batch 内平均距离归一化，消除教师/学生特征尺度差。
++        ds = ds / (ds.mean() + 1e-8)
++        dt = dt / (dt.mean() + 1e-8)
++        return F.smooth_l1_loss(ds, dt.detach())
++
++    def _feature_loss_chan_kl(self, X):
+         f = self.cfg["feature"]
+         names = list(f["taps"])
+         taps_s = _TapCapture(self.model, names)
+@@ -373,8 +1061,10 @@ class DistillRuntime:
+             return 1.0
+         # sensitivity: 浅层权重更低(与"越靠后语义越强"的先验一致);
+         # 真正的敏感度要用 E3 的逐层梯度范数来定, 这里是占位定义。
++        # block 级 tap("layer2.1") 按所属 stage 取先验, 与 stage 级同口径。
+         order = {n: i for i, n in enumerate(["layer1", "layer2", "layer3", "layer4", "avg_pool"])}
+-        return 0.5 ** order.get(name, 0)
++        stage = name.split(".")[0]
++        return 0.5 ** order.get(stage, order.get(name, 0))
+ 
+     # ================= 参数层: 投影 =================
+     def project_weights(self, progress=1.0):
+@@ -386,12 +1076,17 @@ class DistillRuntime:
+         if not self.cfg["weight"]["enabled"] or not self.anchor:
+             return {}
+         w = self.cfg["weight"]
+-        eps = w["epsilon0"]
++        eps0 = float(w["epsilon0"])
++        eps = eps0
+         if w["schedule"] == "tighten":
+-            kappa = max(float(w["kappa"]), 1e-6)
+-            # κ=1.0 时 κ^-progress 恒为 1, 收紧等于没开; 日志里把 eps 与 progress
+-            # 一起打出来, 就是为了让"有没有真的收紧"在日志里可验证。
+-            eps = w["epsilon0"] * (kappa ** -float(progress))
++            kappa = float(w["kappa"])
++            if 0.0 < kappa <= 1.0:
++                # kappa 视为"结束时相对 eps0 的比例"(0.5=收紧到一半), 按 progress 线性收缩。
++                # 原式 eps0*κ^-progress 在 kappa=1.0 时恒为 eps0, 收紧等于没开。
++                eps = eps0 * (1.0 - (1.0 - kappa) * float(progress))
++            else:
++                eps = eps0 * (kappa ** -float(progress))
++        eps_floor = float(w.get("eps_floor", 0.0))
+ 
+         viol, clamped, skipped = 0, 0, 0
+         with torch.no_grad():
+@@ -405,6 +1100,8 @@ class DistillRuntime:
+             # 误伤 43 个张量, 所以这条判据是必需的, 不是可选优化。
+             valid = (an > 0) & (nnz_now == self._anchor_nnz_t)
+             limit = eps * an
++            if eps_floor > 0:
++                limit = limit.clamp(min=eps_floor)   # 小范数张量留一个绝对预算, 不被冻死
+             over = valid & (dn > limit)
+             viol = int(over.sum())
+             skipped = int((~valid).sum())
+@@ -412,6 +1109,12 @@ class DistillRuntime:
+             dev = (dn / an)[valid]                    # 逐层偏离量, 机制是否真的在约束就看它
+             dev_mean = float(dev.mean()) if dev.numel() else 0.0
+             dev_max = float(dev.max()) if dev.numel() else 0.0
++            if dev.numel() >= 2:
++                dev_med = float(dev.median())
++                dev_p90 = float(torch.quantile(dev, 0.9))
++                n_over1 = int((dev > 1.0).sum())
++            else:
++                dev_med, dev_p90, n_over1 = dev_mean, dev_max, 0
+             if idx:
+                 # p + delta*(limit/dn - 1) == a + delta*(limit/dn), 不需要再减一次 a
+                 ratios = (limit[idx] / dn[idx]) - 1.0
+@@ -422,8 +1125,9 @@ class DistillRuntime:
+                 clamped = len(idx)
+         self._note_event(skipped)
+         return {"w_viol": viol, "w_clamped": clamped, "w_skip": skipped,
+-                "eps": eps, "prog": float(progress),
+-                "w_dev_mean": dev_mean, "w_dev_max": dev_max}
++                "eps": eps, "eps0": eps0, "prog": float(progress),
++                "w_dev_mean": dev_mean, "w_dev_max": dev_max,
++                "w_dev_med": dev_med, "w_dev_p90": dev_p90, "w_dev_gt1": n_over1}
+ 
+     # ---- 机制体检: 中间量落盘 ----
+     def emit_diag(self, epoch, step, stats, extra=None):
+diff --git a/only_train_once/distillation/teachers.py b/only_train_once/distillation/teachers.py
+index 2d3f726..b7326cb 100644
+--- a/only_train_once/distillation/teachers.py
++++ b/only_train_once/distillation/teachers.py
+@@ -17,6 +17,7 @@
+ import copy
+ import glob
+ import os
++import random
+ import re
+ 
+ import torch
+@@ -111,10 +112,24 @@ class TeacherPool:
+         self.model = model      # 学生; 准入判据要拿它当参照(此前漏赋值, 准入一开就 AttributeError)
+         self.hist = []          # [(epoch, model)]
+         self.cf = None
++        self.ema = None         # F7: step 级 EMA 教师(替代 nearest 位)
++        self._ema_cfg = dict((t["hist"] or {}).get("ema") or {})
++        self._ema_on = bool(self._ema_cfg.get("enabled", False))
+         self.notes = []
+         self._log = log or (lambda tag, msg: None)
+         self.val_loader = val_loader
+ 
++        # dynamic 教师集合需要的信息: 当前 run 的 out_dir/前缀 + 加载工厂。
++        self.out_dir = out_dir
++        self.model_name = model_name
++        self.mode = mode
++        self.model_factory = model_factory
++        self._hcfg = None
++        self._src_dir = out_dir
++        self._src_mode = mode
++        self._dense = None
++        self._dynamic_cache = {}
++
+         t = cfg["teacher"]
+         self._build_hist(t["hist"], out_dir, model_name, mode, model_factory)
+         self._build_cf(t["cf"], model)
+@@ -127,6 +142,39 @@ class TeacherPool:
+         # 当教师)时由配置指定, 前缀里的 mode 也要跟着变。
+         src_dir = hcfg.get("source_dir") or out_dir
+         src_mode = hcfg.get("source_mode") or mode
++        self._hcfg = hcfg
++        self._src_dir = src_dir
++        self._src_mode = src_mode
++
++        # dynamic 模式: dense(热身末) + nearest(上一 epoch) + random(历史窗口)。
++        # 不是静态取 earliest/mid/end; 每期由 refresh(current_epoch) 重新装。
++        if bool(hcfg.get("dynamic", False)):
++            cands = discover_hist_candidates(src_dir, model_name, src_mode)
++            if not cands:
++                raise RuntimeError(
++                    f"T_hist dynamic=true 但 {src_dir}/checkpoints 下没有 "
++                    f"{model_name}_{src_mode}_ep*.pt; 无法建立 dense 教师。")
++            dense_ep = int(hcfg.get("dense_epoch", 50))
++            exact = [(ep, p) for ep, p in cands if ep == dense_ep]
++            if exact:
++                dense_pair = exact[0]
++            else:
++                le = [(ep, p) for ep, p in cands if ep <= dense_ep]
++                dense_pair = le[-1] if le else cands[-1]
++                self._log("DISTILL",
++                          f"T_hist dynamic: 没有 ep{dense_ep} dense 快照, "
++                          f"回退到 ep{dense_pair[0]}")
++            try:
++                dense = load_teacher(model_factory, dense_pair[1], self.device)
++            except Exception as e:
++                raise RuntimeError(
++                    f"T_hist dynamic: dense ep{dense_pair[0]} 加载失败: {e}")
++            self._dense = (dense_pair[0], dense)
++            self.hist = [self._dense]
++            self.notes.append(f"T_hist dynamic: dense=ep{dense_pair[0]}")
++            self._log("DISTILL", self.notes[-1])
++            return
++
+         cands = discover_hist_candidates(src_dir, model_name, src_mode)
+         if not cands:
+             # 必须硬失败。没有教师时软标签/特征锚/ref 位会全部静默关闭, 训练照跑、
+@@ -219,6 +267,114 @@ class TeacherPool:
+                 chosen.append(c)
+         return chosen[:k]
+ 
++    def refresh(self, current_epoch):
++        """dynamic 模式: 每期刷新 nearest / random, dense 保持不变。
++
++        current_epoch 用 1-based 绝对 epoch(与 ckpt 文件名一致)。调用方在
++        train_one_epoch 之前调用; 只扫描 <= current_epoch-1 的快照, 避免把
++        还没训练完的当前权重当教师。
++        """
++        if self._dense is None or not bool((self._hcfg or {}).get("dynamic", False)):
++            return
++        if current_epoch is None or current_epoch <= 1:
++            return
++        cands = discover_hist_candidates(
++            self.out_dir, self.model_name, self.mode,
++            max_epoch=int(current_epoch) - 1)
++        if not cands:
++            return
++        dense_ep = self._dense[0]
++        dense_model = self._dense[1]
++
++        near_window = max(1, int(self._hcfg.get("nearest_window", 3)))
++        near_pool = [(ep, p) for ep, p in cands
++                     if ep != dense_ep and ep >= int(current_epoch) - near_window]
++        nearest = near_pool[-1] if near_pool else None
++
++        # F7: EMA 教师顶替 nearest 位 —— 期内 390 step 的教师滞后由 step 级 EMA
++        # 补上(nearest 是上一期的快照, 期内完全不动)。commit 时(每期开始)重置为学生。
++        if self._ema_on:
++            self._ensure_ema()
++            self.reset_ema()
++
++        random_window = max(1, int(self._hcfg.get("random_window", 20)))
++        rand_pool = [(ep, p) for ep, p in cands
++                     if ep != dense_ep and (nearest is None or ep != nearest[0])
++                     and ep >= int(current_epoch) - random_window]
++        random_pair = None
++        if rand_pool:
++            seed = int(self._hcfg.get("random_seed", 1)) + int(current_epoch)
++            random_pair = random.Random(seed).choice(rand_pool)
++
++        def _get(pair):
++            if pair is None:
++                return None
++            ep, path = pair
++            cached = self._dynamic_cache.get(ep)
++            if cached is not None:
++                return (ep, cached)
++            try:
++                m = load_teacher(self.model_factory, path, self.device)
++            except Exception as e:
++                self._log("DISTILL", f"dynamic 教师 ep{ep} 加载失败, 跳过: {e}")
++                return None
++            self._dynamic_cache[ep] = m
++            return (ep, m)
++
++        if self._ema_on and nearest is not None:
++            # 沿用 nearest 的 epoch 标签(CKA 键 / teacher_type 判据都按它走), 权重换成 EMA
++            near_pair = (nearest[0], self.ema)
++        else:
++            near_pair = _get(nearest)
++        rand_pair = _get(random_pair)
++        kept = [self._dense]
++        for pair in (near_pair, rand_pair):
++            if pair is not None and pair[0] not in [e for e, _ in kept]:
++                kept.append(pair)
++        self.hist = kept
++        # 只保留当前三个; 其余缓存释放, 避免显存随 epoch 增长。
++        keep_eps = {e for e, _ in kept}
++        self._dynamic_cache = {e: m for e, m in self._dynamic_cache.items()
++                               if e in keep_eps}
++        eps = [e for e, _ in kept]
++        self.notes = [f"T_hist dynamic: ep={eps}"
++                      + (" [nearest=EMA]" if self._ema_on else "")]
++        self._log("DISTILL", self.notes[-1])
++
++    # ---------------- F7: step 级 EMA 教师 ----------------
++    def _ensure_ema(self):
++        if self.ema is not None:
++            return
++        self.ema = copy.deepcopy(self.model)
++        self.ema.requires_grad_(False)
++        self.ema.eval()
++
++    def reset_ema(self):
++        """commit 时把 EMA 拉回当前学生: 跨期不继承旧漂移, 只补期内滞后。"""
++        if not self._ema_on or self.ema is None:
++            return
++        with torch.no_grad():
++            for pe, ps in zip(self.ema.parameters(), self.model.parameters()):
++                pe.copy_(ps.detach())
++            for be, bs in zip(self.ema.buffers(), self.model.buffers()):
++                be.copy_(bs.detach())
++
++    def step_ema(self, step):
++        """每 every_steps 步更新一次: θ_ema = decay*θ_ema + (1-decay)*θ。"""
++        if not self._ema_on or self.ema is None:
++            return
++        every = max(1, int(self._ema_cfg.get("every_steps", 10)))
++        if step % every != 0:
++            return
++        d = float(self._ema_cfg.get("decay", 0.99))
++        with torch.no_grad():
++            for pe, ps in zip(self.ema.parameters(), self.model.parameters()):
++                pe.mul_(d).add_(ps.detach(), alpha=1.0 - d)
++            # BN 统计量直接跟(EMA 一份 BN running stats 没意义, 会让教师和学生的
++            # 归一化口径错开, 特征距离失真)
++            for be, bs in zip(self.ema.buffers(), self.model.buffers()):
++                be.copy_(bs.detach())
++
+     # ---------------- T_cf ----------------
+     def _build_cf(self, ccfg, model):
+         """S1 影子副本: 结构、剪枝掩码、量化参数全都照抄当前模型。"""
+diff --git a/only_train_once/optimizer/base_hybrid_sparse_optimizer.py b/only_train_once/optimizer/base_hybrid_sparse_optimizer.py
+index cd0c879..ce4529e 100644
+--- a/only_train_once/optimizer/base_hybrid_sparse_optimizer.py
++++ b/only_train_once/optimizer/base_hybrid_sparse_optimizer.py
+@@ -16,6 +16,9 @@ from .base_optimizer import BaseOptimizer
+ from .hyperparameter import DEFAULT_OPT_PARAMS, SUPPORT_GRADIENT_ESTIMATES
+ from .importance_score import calculate_importance_score, adjust_importance_criteria
+ 
++# 日志开关: 关闭时在拼接/统计之前就跳过, 而不是靠 handler 层过滤
++from only_train_once.utils.log_switches import on as _log_on
++
+ 
+ class SparseOptimizerMetrics:
+     num_groups = 0
+@@ -198,24 +201,55 @@ class BaseHybridSparseOptimizer(BaseOptimizer):
+                         history_window=getattr(self, "_mcss_history_window", 5),
+                         smooth_factor=smooth,
+                     )
++                    # MCSS 生效性观测: adjust 内部 logger 是 DACO.importance_score,
++                    # 没有 handler, 日志不落盘 -> 这里补一条确认它真的改了分数。
++                    _k = list(group["importance_scores"].keys()) if _log_on("mcss") else []
++                    if _k:
++                        _m = group["importance_scores"][_k[0]]
++                        _mm = float(_m.float().mean().item()) if hasattr(_m, "float") else float(_m)
++                        self.logger.info(
++                            f"[DACO][MCSS] step={self.num_steps} smooth={smooth} "
++                            f"W={getattr(self, '_mcss_history_window', 5)} "
++                            f"n_crit={len(_k)} adj_mean={_mm:.4e}"
++                        )
+ 
+         # Normalize importance_score
+-        # Calculate normalization_denoms
++        #   global (默认, 原版口径): 全模型所有层共用一个 Frobenius 范数。
++        #   layer : 每层各自归一。目的见 docs/METHOD_CHANGES_SCORE_KL.md——
++        #           全局范数下"某层分数整体偏小"会让该层所有组在全局 top-K 里垫底,
++        #           表现为层内剪枝比例 12%~59% 的悬殊差异, 而该差异来自分数幅度
++        #           (受参数量/初始化影响), 与"冗余度"无关。
++        _norm_mode = str(getattr(self, "score_norm", "global") or "global").lower()
+         normalization_denoms = dict.fromkeys(
+             self.importance_score_criteria.keys(), self.safe_guard
+         )
+-        for group in self.param_groups:
+-            if group["is_prunable"] and not group["is_auxiliary"]:
+-                for proxy_name in self.importance_score_criteria:
+-                    if not proxy_name in group["importance_scores"]:
+-                        continue
+-                    normalization_denoms[proxy_name] += torch.sum(
+-                        group["importance_scores"][proxy_name] ** 2, dim=0
+-                    ).item()
+-        for proxy_name in normalization_denoms:
+-            normalization_denoms[proxy_name] = (
+-                np.sqrt(normalization_denoms[proxy_name]) + self.safe_guard
+-            )
++        _layer_denoms = {}   # id(group) -> {proxy: denom}; 不写进 group, 避免污染 state_dict
++        if _norm_mode == "layer":
++            for group in self.param_groups:
++                if group["is_prunable"] and not group["is_auxiliary"]:
++                    _d = dict.fromkeys(self.importance_score_criteria.keys(), self.safe_guard)
++                    for proxy_name in self.importance_score_criteria:
++                        if not proxy_name in group["importance_scores"]:
++                            continue
++                        _d[proxy_name] += torch.sum(
++                            group["importance_scores"][proxy_name] ** 2, dim=0
++                        ).item()
++                    _layer_denoms[id(group)] = {
++                        k: float(np.sqrt(v) + self.safe_guard) for k, v in _d.items()
++                    }
++        else:
++            for group in self.param_groups:
++                if group["is_prunable"] and not group["is_auxiliary"]:
++                    for proxy_name in self.importance_score_criteria:
++                        if not proxy_name in group["importance_scores"]:
++                            continue
++                        normalization_denoms[proxy_name] += torch.sum(
++                            group["importance_scores"][proxy_name] ** 2, dim=0
++                        ).item()
++            for proxy_name in normalization_denoms:
++                normalization_denoms[proxy_name] = (
++                    float(np.sqrt(normalization_denoms[proxy_name])) + self.safe_guard
++                )
+ 
+         global_start_idx = 0
+         for group in self.param_groups:
+@@ -224,9 +258,11 @@ class BaseHybridSparseOptimizer(BaseOptimizer):
+                 for proxy_name in self.importance_score_criteria:
+                     if not proxy_name in group["importance_scores"]:
+                         continue
++                    _den = (normalization_denoms[proxy_name]
++                            if _norm_mode != "layer"
++                            else _layer_denoms[id(group)][proxy_name])
+                     group["importance_scores"][proxy_name].mul_(
+-                        self.importance_score_criteria[proxy_name]
+-                        / normalization_denoms[proxy_name]
++                        self.importance_score_criteria[proxy_name] / _den
+                     )
+                     if group["importance_scores"]["overall"] is None:
+                         group["importance_scores"]["overall"] = group[
+diff --git a/only_train_once/optimizer/base_optimizer.py b/only_train_once/optimizer/base_optimizer.py
+index b3e2148..27f2a5d 100644
+--- a/only_train_once/optimizer/base_optimizer.py
++++ b/only_train_once/optimizer/base_optimizer.py
+@@ -47,15 +47,23 @@ class BaseOptimizer(Optimizer):
+         版本完全一致。设环境变量 OTO_OPT_FOREACH=0 可回退到旧实现做对照。
+         """
+         use_foreach = os.environ.get("OTO_OPT_FOREACH", "1") != "0"
++        # 混合模式开关: 主 variant 走 sgd 时, 量化参数 (d_quant/t_quant/q_m) 仍强制走 Adam 归一化。
++        # 原因: 量化参数的梯度是对整个 tensor 求和 (量级可达 1e9), 固定步长会一步爆炸;
++        #       Adam 的 m/sqrt(v) 把这层尺度消掉, 只保留方向。OTO_QUANT_ADAM=0 可关掉做对照。
++        quant_adam = os.environ.get("OTO_QUANT_ADAM", "1") != "0"
+         for group in self.param_groups:
+-            is_adam = group["variant"] == "adam" or group["variant"] == "adamw"
++            variant = group["variant"]
++            group["grad_variant"] = dict()
++            if variant == "sgd" and quant_adam:
++                self._compute_grad_variant_mixed(group, use_foreach)
++                continue
++            is_adam = variant == "adam" or variant == "adamw"
+             first_bias_correction = (
+                 1.0 - group["first_momentum"] ** self.num_steps if is_adam else None
+             )
+             second_bias_correction = (
+                 1.0 - group["second_momentum"] ** self.num_steps if is_adam else None
+             )
+-            group["grad_variant"] = dict()
+             if use_foreach:
+                 self._compute_grad_variant_foreach(
+                     group, is_adam, first_bias_correction, second_bias_correction
+@@ -65,6 +73,48 @@ class BaseOptimizer(Optimizer):
+                     group, is_adam, first_bias_correction, second_bias_correction
+                 )
+ 
++    @staticmethod
++    def _is_quant_param(name):
++        return ("d_quant" in name) or ("t_quant" in name) or ("q_m" in name)
++
++    def _compute_grad_variant_mixed(self, group, use_foreach):
++        """sgd 主 variant + 量化参数走 adam 的混合归一化。
++
++        只在 grad_variant 这一层分派: 量化参数写入 m/sqrt(v), 其余写入 (动量平滑后的) 原始梯度。
++        下游各 step 函数统一为 p -= lr * grad_variant, 因此无需改动。
++        """
++        q_names, q_params, w_names, w_params = [], [], [], []
++        for n, p in zip(group["p_names"], group["params"]):
++            if self._is_quant_param(n):
++                q_names.append(n)
++                q_params.append(p)
++            else:
++                w_names.append(n)
++                w_params.append(p)
++
++        fn = (self._compute_grad_variant_foreach if use_foreach
++              else self._compute_grad_variant_legacy)
++
++        if q_names:
++            # 量化参数固定用 Adam 标准动量, 与主 variant 的 --momentum 解耦
++            beta1, beta2 = 0.9, 0.999
++            bc1 = 1.0 - beta1 ** self.num_steps
++            bc2 = 1.0 - beta2 ** self.num_steps
++            sub = dict(group)
++            sub["p_names"] = q_names
++            sub["params"] = q_params
++            sub["first_momentum"] = beta1
++            sub["second_momentum"] = beta2
++            sub["grad_variant"] = group["grad_variant"]
++            fn(sub, True, bc1, bc2)
++
++        if w_names:
++            sub = dict(group)
++            sub["p_names"] = w_names
++            sub["params"] = w_params
++            sub["grad_variant"] = group["grad_variant"]
++            fn(sub, False, None, None)
++
+     def _compute_grad_variant_legacy(
+         self, group, is_adam, first_bias_correction, second_bias_correction
+     ):
+diff --git a/only_train_once/optimizer/geta.py b/only_train_once/optimizer/geta.py
+index 70bd8f7..3cf1f02 100644
+--- a/only_train_once/optimizer/geta.py
++++ b/only_train_once/optimizer/geta.py
+@@ -12,6 +12,8 @@ from only_train_once.transform import (
+     tensor_transformation_param_group,
+ )
+ 
++from only_train_once.utils.log_switches import on as _log_on
++
+ from .base_hybrid_sparse_optimizer import BaseHybridSparseOptimizer
+ from .importance_score import set_log_dir as _set_score_log_dir
+ 
+@@ -64,12 +66,111 @@ class RCAJSController:
+         self.prev_kl_div = None
+         self.kl_window_size = 5
+         self.kl_history = []
++        # 分数分布诊断 (只记录, 不参与决策)
++        self.prev_score_dist = None   # 上一期的概率分布, 用于算 KL(P_t || P_{t-1})
++        self.kl_uniform = 0.0
++        self.norm_entropy = 1.0
++        self.kl_prev = float("nan")
++
++        # 可选摊平闸门(默认关闭)。RCAJS 的本意是"gap 大就剪得多"的闭环自适应,
++        # 前期 rate 高于 fixed 是设计使然而非缺陷, 因此不得默认改写它的节奏。
++        # 只有配置显式给 pace_factor 时才启用; periods_left 由外部每期写入。
++        self.periods_left = None
++        self.pace_factor = None
++        # BN 重估事件标志: commit 后置 True, 训练侧用完清掉
++        self._bn_recalib_needed = False
++        # 总期数: 用于把 target 按余弦形状摊到整段(need/剩余余弦份额)
++        self.total_periods = None
++        # 每期闭环因子的轨迹 f_t = Ψ * exp(βΔ_p), 用于把"震荡"累积进形状本身。
++        # 只作为权重被累积, 不直接改总量, 所以末端仍严格等于 target。
++        self._feedback_track = []
+ 
+         # 位宽自适应
+         self.bit_layers_below_max_count = 0
+         self.bit_layers_total_count = 0
+         self.bit_reduction_triggered = False
++        # --- 相位锚点 / 减速守卫 / 尾段补账（默认全旧口径，不影响存量结果）---
++        self.phase_shift = 0.0             # 余弦相位提前量 [0,0.5]: 越大减速越早
++        self.guard_enabled = False
++        self.guard_triggers = {}
++        self.guard_slow_factor = 0.5
++        self.guard_hold_left = 0
++        self.guard_last = {}
++        self.guard_events = []
++        self.tail_repay = True
++
++    def configure_guard(self, phase_shift=None, guard_cfg=None, tail_repay=None):
++        """装配"相位锚点 + 减速守卫 + 尾段补账"，三者默认都保持旧口径。
++
++        guard_cfg 形如:
++            {"enabled": true, "slowdown_factor": 0.5,
++             "triggers": {"acc": {"drop": 3.0, "hold": 2},
++                          "bit": {"drop": 1.0, "hold": 2}}}
++        triggers 的 key 是信号名（acc / bit / 任意自定义），drop 是"比上一期下降多少
++        就触发"（acc 用百分点、bit 用 bit 数），hold 是触发后维持慢速的期数。
++        这样以后接"位宽掉太快也缓一下"只需要多一条 trigger，不用改预算逻辑。
++        """
++        if phase_shift is not None:
++            self.phase_shift = max(0.0, min(0.5, float(phase_shift)))
++        if tail_repay is not None:
++            self.tail_repay = bool(tail_repay)
++        if isinstance(guard_cfg, dict):
++            self.guard_enabled = bool(guard_cfg.get("enabled", False))
++            self.guard_slow_factor = float(guard_cfg.get("slowdown_factor", 0.5))
++            trig = guard_cfg.get("triggers") or {}
++            self.guard_triggers = {}
++            for _k, _v in trig.items():
++                if isinstance(_v, dict):
++                    self.guard_triggers[str(_k)] = {
++                        "drop": float(_v.get("drop", 0.0)),
++                        "hold": max(1, int(_v.get("hold", 1))),
++                    }
++        if self.guard_enabled:
++            self.logger.info(
++                f"[RCAJS] guard on phase_shift={self.phase_shift} "
++                f"slow={self.guard_slow_factor} triggers={self.guard_triggers} "
++                f"tail_repay={self.tail_repay}"
++            )
+ 
++    def configure_guard_from_args(self, args):
++        """从 train.py 的 args 装配；compression 段优先，其次顶层同名键。"""
++        _cj = getattr(args, "compression", None)
++        _src = _cj if isinstance(_cj, dict) else {}
++        self.configure_guard(
++            phase_shift=_src.get("prune_phase_shift",
++                                 getattr(args, "prune_phase_shift", None)),
++            guard_cfg=_src.get("prune_guard", getattr(args, "prune_guard", None)),
++            tail_repay=_src.get("prune_tail_repay",
++                                getattr(args, "prune_tail_repay", None)),
++        )
++
++    def report_signal(self, kind, value, period=-1):
++        """训练侧每期回传一个可观测量：acc(百分点) / bit(平均位宽) / 自定义名。
++
++        只比较"比上一期掉多少"，触发后把本期额度压到 slowdown_factor 并维持
++        hold 期；少剪的组数由 compute_period_budget_groups 的尾段补账追回。
++        """
++        if not self.guard_enabled or value is None:
++            return
++        _trig = self.guard_triggers.get(str(kind))
++        if _trig is None:
++            return
++        try:
++            _v = float(value)
++        except (TypeError, ValueError):
++            return
++        _prev = self.guard_last.get(str(kind))
++        self.guard_last[str(kind)] = _v
++        if _prev is None or _trig["drop"] <= 0:
++            return
++        _drop = _prev - _v
++        if _drop >= _trig["drop"]:
++            self.guard_hold_left = max(self.guard_hold_left, _trig["hold"])
++            self.guard_events.append((int(period), str(kind), round(_drop, 3)))
++            self.logger.info(
++                f"[DACO][GUARD] period={period} kind={kind} drop={_drop:.3f} "
++                f"-> slow x{self.guard_slow_factor} hold={_trig['hold']}"
++            )
+     def compute_current_sparsity(self, num_pruned_groups: int) -> float:
+         """计算当前稀疏度 = 已剪枝组数 / 总组数"""
+         self.current_sparsity = num_pruned_groups / max(self.total_groups, 1)
+@@ -98,26 +199,55 @@ class RCAJSController:
+         return max(0.1, stability_term)  # 下限 0.1
+ 
+     def compute_kl_divergence(self, score_dist: torch.Tensor) -> float:
++        """分数分布诊断 (只记录, 不参与任何决策)。
++
++        原口径存在两个问题:
++          1. 反了: KL(P||U) 越小是"分布更接近均匀", 原注释写的是"越不均匀";
++          2. 无信息量: softmax 的锐度由分数绝对值决定, 实测 kl≈1e-4, 说明
++             softmax 后几乎完全均匀 —— 该值主要在反映"分数整体量级",
++             而不是"分组之间有没有区分度"。
++
++        改为先做尺度无关标准化 (z-score 后再 softmax), 输出三个量:
++          kl_uniform   : KL(P||U), 现在反映区分度, 越集中越大
++          norm_entropy : H(P)/log(N), 1=完全均匀(没区分度), 0=单点集中
++          kl_prev      : KL(P_t||P_{t-1}), 分布稳定性, 越小说明选择依据越稳
++
++        返回值仍为 kl_uniform, 对外接口不变。
+         """
+-        计算当前分数分布与均匀分布的 KL 散度
+-        KL(Uniform || Score) 越小 → 分布越不均匀（剪枝越激进）
+-        用于判断是否接近收敛
+-        """
+-        # 归一化为概率分布
+-        probs = torch.nn.functional.softmax(score_dist.flatten(), dim=0)
+-        probs = probs.cpu().numpy()
++        x = score_dist.flatten().float()
++        n = int(x.numel())
++        if n < 2:
++            return 0.0
++
++        # 尺度无关: 减均值除标准差后再 softmax, 否则量纲完全支配结果
++        x = (x - x.mean()) / (x.std() + 1e-8)
++        probs = torch.nn.functional.softmax(x, dim=0).cpu().numpy()
+         probs = np.maximum(probs, 1e-10)  # 避免 log(0)
+ 
+-        # 均匀分布
+-        uniform = 1.0 / len(probs)
+-        kl_div = np.sum(probs * np.log(probs / uniform))
++        uniform = 1.0 / n
++        kl_uniform = float(np.sum(probs * np.log(probs / uniform)))
++
++        # 归一化熵: 1=完全均匀(无区分度), 0=完全集中
++        norm_entropy = float(-np.sum(probs * np.log(probs)) / math.log(n))
++        norm_entropy = min(1.0, max(0.0, norm_entropy))
++
++        # 与上一期分布比: 反映"选择依据是否稳定"
++        kl_prev = float("nan")
++        if self.prev_score_dist is not None and len(self.prev_score_dist) == n:
++            q = np.maximum(np.asarray(self.prev_score_dist, dtype=np.float64), 1e-10)
++            kl_prev = float(np.sum(q * np.log(q / probs)))
++        self.prev_score_dist = probs.astype(np.float64)
++
++        self.kl_uniform = kl_uniform
++        self.norm_entropy = norm_entropy
++        self.kl_prev = kl_prev
+ 
+         # 滑动平均
+-        self.kl_history.append(kl_div)
++        self.kl_history.append(kl_uniform)
+         if len(self.kl_history) > self.kl_window_size:
+             self.kl_history.pop(0)
+ 
+-        return kl_div
++        return kl_uniform
+ 
+     def should_early_stop(self, num_active_redundant: int) -> bool:
+         """
+@@ -136,6 +266,119 @@ class RCAJSController:
+             return True
+         return False
+ 
++    def compute_cum_target_groups(self, total_groups: int) -> int:
++        """
++        到本期为止"应该累计剪掉的组数"(整数)。
++
++        设计: 每期保底 1 组 + 剩余按余弦权重分配。
++
++        - 纯余弦份额(旧版)在末段每期增量会掉到 1 组以下, round 之后就是 0,
++          于是出现 6~14 期空转 —— 任何一期完全不剪都是不希望发生的,
++          因为"这一期什么都没做"等于白白消耗一个训练期。
++        - 因此把总预算拆成两部分: 先给每期 1 组(共 T 组)作为地板,
++          再用余弦权重分配剩下的 (target*n - T) 组。余弦份额保证前多后少,
++          地板保证末段仍然是每期 1 组而不是 0 组。
++        - 若 target*n < T(目标太稀, 每期 1 组都不够分), 退化为"每期 1 组,
++          剪到 target 就停", 由 remain_to_target 截断。
++
++        返回的是"累计位置"而不是"本期增量", 所以取整误差不跨期累积。
++        """
++        T = int(self.total_periods or self.periods_left or 1)
++        t = max(0, min(T - 1, T - int(self.periods_left or T)))
++        N = int(round(self.target_sparsity * total_groups))
++        if N >= T:
++            extra = N - T
++            w_all = sum(1.0 + math.cos(math.pi * k / T) for k in range(T))
++            w_cum = sum(1.0 + math.cos(math.pi * k / T) for k in range(t + 1))
++            frac = w_cum / max(w_all, 1e-9)
++            return int(round((t + 1) + extra * frac))
++        return int(min(t + 1, N))
++
++    def compute_period_budget_groups(self, total_groups: int,
++                                     num_pruned_groups: int) -> int:
++        """本期应该剪掉多少个组 —— 计划(余弦) + 地板(每期1组) + 闭环 + 守卫, 四者合一。
++
++        N_total = target * n, N_floor = T, N_extra = N_total - N_floor(按余弦分配)。
++        余弦只决定形状(前多后少), 地板保证任何一期都不空转。
++
++        本期额度 = 计划累计(t_shape+1 + N_extra*frac) - 已剪, 所以"少剪了"会自然变成
++        下一期的欠账。尾段(max(2, T//5) 期)改为把欠账按剩余期均摊, 避免末尾一期突击。
++
++        phase_shift>0 时余弦相位提前, 减速更早到来, 且不引入任何反馈环。
++        实测 0.4 臂 ep25 已完成目标 74%, 形状相位只走 50%, 减速段整体落在容量悬崖之后。
++
++        减速守卫(guard) 在外部报告 acc/bit 信号后触发, 把当期额度压到 slow_factor,
++        维持 hold 期; 少剪的部分由上面同一套欠账机制追回。
++        """
++        T = int(self.total_periods or self.periods_left or 1)
++        N = int(round(self.target_sparsity * total_groups))
++        if N <= 0:
++            return 0
++        if num_pruned_groups >= N:
++            return 0
++        # 目标太稀: 每期 1 组都不够分, 就每期 1 组剪到 target 为止
++        if N < T:
++            return 1
++
++        t = max(0, min(T - 1, T - int(self.periods_left or T)))
++        # 形状相位: 余弦只决定"前多后少", 相位偏移让减速更早到来。
++        # phase_shift=0 是原口径; 0.25 时 ep25 的余弦权重从 1.0 降到 0.29,
++        # 跨 0.30 那段自动变慢, 且不引入"剪得多->相位进得快->剪更多"的正反馈。
++        t_shape = t
++        N_floor = T
++        N_extra = N - N_floor
++        pruned_extra = max(0, num_pruned_groups - t)   # 前 t 期已按地板剪掉 t 组
++
++        # 尾段补账: 最后 max(2, T//5) 期把"目标 - 实际"的欠账按剩余期均摊
++        if self.tail_repay and t >= T - max(2, T // 5):
++            _left = max(1, T - t)
++            _debt = N - num_pruned_groups
++            return int(max(0, min(_debt, math.ceil(_debt / _left))))
++        if t >= T - 1:
++            return int(N - num_pruned_groups)      # 最后一期清空余量
++
++        delta_p = self.target_sparsity - (num_pruned_groups / max(total_groups, 1))
++        stability = self.compute_stability_term()
++        f = stability * math.exp(self.beta_p * delta_p)
++        f = min(2.0, max(0.5, float(f)))
++
++        # 闭环作用在"累积形状"上: 当期乘数会被"剩余预算"立刻抵消, 等于没有闭环。
++        # 把 f 折进余弦权重累积后, 震荡大(f<1)时进度曲线后移, 形状真的变化。
++        if len(self._feedback_track) <= t:
++            while len(self._feedback_track) < t:
++                self._feedback_track.append(1.0)
++            self._feedback_track.append(f)
++        else:
++            self._feedback_track[t] = f
++
++        w_cum = 0.0
++        w_all = 0.0
++        for k in range(T):
++            wk = 1.0 + math.cos(math.pi * min(1.0, k / T + self.phase_shift))
++            fk = self._feedback_track[k] if k < len(self._feedback_track) else 1.0
++            w_all += wk * fk
++            if k <= t_shape:
++                w_cum += wk * fk
++        frac = w_cum / max(w_all, 1e-9)
++
++        # 累计目标已含地板项 (t_shape+1): 本期额度 = 计划位置 - 已剪, 不额外 +1,
++        # 否则地板被重复计入, 每期多剪 1 组并跨期累积(实测 ep12 就漂移 12 组)。
++        cum_target = (t_shape + 1) + N_extra * frac
++        K = max(1, int(round(cum_target)) - num_pruned_groups)
++
++        # 减速守卫: 触发期把额度压到 slow_factor, 差额由尾段补账追回
++        if self.guard_hold_left > 0:
++            K = max(1, int(round(K * self.guard_slow_factor)))
++            self.guard_hold_left -= 1
++
++        # 给后面的每一期留至少 1 组, 避免把预算提前吃光导致末段空转
++        if self.periods_left and int(self.periods_left) > 1:
++            reserve = int(self.periods_left) - 1
++            K = min(K, N - reserve - num_pruned_groups)
++        K = max(1, K)
++        return int(min(K, N - num_pruned_groups))
++
++
+     def compute_adaptive_prune_rate(self, base_rate: float = None) -> float:
+         """
+         [核心] 自适应剪枝率计算 — Lagrangian 闭环控制
+@@ -153,23 +396,50 @@ class RCAJSController:
+         stability_term = self.compute_stability_term()
+ 
+         if base_rate is None:
+-            # Cosine 退火基础剪枝率 (与原 DGD 一致)
+-            progress = min(1.0, self.current_sparsity / max(self.target_sparsity, 0.01))
+-            base_rate = 0.01 + 0.07 * (1 + math.cos(math.pi * progress)) / 2
++            # 余弦形状摊开 + 震荡微调。
++            # 原式 0.01 + 0.07*(1+cos)/2 在未剪时给出 0.08/期, 是绝对速率而非"占目标的份额":
++            # 30 期 × 0.08 = 2.4 = target 0.3 的 8 倍 -> 实测 ep9 就剪满 0.2991。
++            # 现改为: 把"还差多少"按余弦权重摊到剩余各期, 使 ∫rate = target。
++            #   w_t = 1 + cos(pi*t/T)          (t=0 最大, t=T 趋零 -> 前多后少)
++            #   rate_t = (target - current) * w_t / Σ_{k=t}^{T-1} w_k
++            # 再乘 stability_term 做震荡微调(震荡大则减速), exp(βΔ) 仅保留极小增益。
++            if self.periods_left is not None and self.periods_left > 0:
++                _T = int(self.total_periods or self.periods_left)
++                _t = max(0, min(_T - 1, _T - int(self.periods_left)))
++                _need = max(0.0, self.target_sparsity - self.current_sparsity)
++                _w_t = 1.0 + math.cos(math.pi * _t / _T)
++                _w_rem = sum(1.0 + math.cos(math.pi * k / _T) for k in range(_t, _T))
++                base_rate = _need * _w_t / max(_w_rem, 1e-9)
++            else:
++                progress = min(1.0, self.current_sparsity / max(self.target_sparsity, 0.01))
++                base_rate = 0.01 + 0.07 * (1 + math.cos(math.pi * progress)) / 2
+ 
+         # Lagrangian 自适应修正
+-        adaptive_factor = math.exp(-self.beta_p * delta_p)
++        adaptive_factor = math.exp(self.beta_p * delta_p)
+         self.curr_pruning_rate = base_rate * adaptive_factor * stability_term
+ 
++        # 可选摊平闸门(默认关闭, 见 __init__ 说明): 开启后 rate 不超过
++        # "剩余预算按剩余期数均摊"的 pace_factor 倍。不开时保留 RCAJS 原始节奏。
++        _cap = 0.15
++        if (self.pace_factor is not None and self.periods_left is not None
++                and self.periods_left > 0):
++            _remain = max(0.0, self.target_sparsity - self.current_sparsity)
++            _per_period = _remain / max(int(self.periods_left), 1)
++            _cap = min(_cap, self.pace_factor * _per_period)
+         # 硬约束: 剪枝率上限
+-        self.curr_pruning_rate = np.clip(self.curr_pruning_rate, 0.001, 0.15)
++        self.curr_pruning_rate = np.clip(
++            self.curr_pruning_rate, 0.001, max(float(_cap), 0.001))
+ 
+         return self.curr_pruning_rate
+ 
+-    def update_bit_adaptive(self, bit_layers_dict: dict, max_bit: int = 16):
++    def update_bit_adaptive(self, bit_layers_dict: dict, max_bit: int = 16,
++                            allow_repeat: bool = False):
+         """
+         位宽自适应触发判断: 当 φ_b (低于 max_bit 的层比例) > φ_b_threshold 时
+-        触发一次 bit_reduction
++        触发 bit_reduction。
++
++        allow_repeat=False(step 档): 整个训练只触发一次(原行为, 保持旧实验可复现);
++        allow_repeat=True (auto 档): 每期重新判定, 否则触发过一次后阈值永远失效。
+         """
+         if not bit_layers_dict:
+             return False
+@@ -193,7 +463,8 @@ class RCAJSController:
+         self.bit_layers_below_max_count = below_max_count
+         self.bit_layers_total_count = total_count
+ 
+-        should_trigger = (phi_b > self.phi_b_threshold) and not self.bit_reduction_triggered
++        should_trigger = (phi_b > self.phi_b_threshold) and (
++            allow_repeat or not self.bit_reduction_triggered)
+         # 结构化日志: 记录 φ_b 实测值 (无论是否触发), 便于敏感性分析
+         self.logger.info(
+             f"[DACO][RCAJS] bit_adaptive check: phi_b={phi_b:.4f} threshold={self.phi_b_threshold} "
+@@ -292,6 +563,7 @@ class GETA(BaseHybridSparseOptimizer):
+         weight_decay=None,
+ 
+         diffusion_noise_init=1e-4,
++        diffusion_noise_ratio=0.5,
+         diffusion_steps=None,
+ 
+         target_group_sparsity=0.5,
+@@ -308,6 +580,7 @@ class GETA(BaseHybridSparseOptimizer):
+         max_bit_wt=16,
+         min_bit_act=2,
+         max_bit_act=16,
++        bit_schedule="step",
+         grad_clip_min=-1.0,
+         grad_clip_max=1.0,
+         verbose="False",  # if verbose="False", no information is printed
+@@ -340,6 +613,10 @@ class GETA(BaseHybridSparseOptimizer):
+         self.max_bit_wt = max_bit_wt  # Maximum bit width for weights
+         self.min_bit_act = min_bit_act  # Minimum bit width for activations
+         self.max_bit_act = max_bit_act  # Maximum bit width for activations
++        # 位宽上限的下降方式:
++        #   "step" 每期无条件降 bit_reduction (GETA 原始行为, 保持旧实验可复现)
++        #   "auto" 只有 phi_b 越阈才降, 上限维持不动(让量化在位宽上自由学习)
++        self.bit_schedule = bit_schedule
+         self.grad_clip_min = grad_clip_min
+         self.grad_clip_max = grad_clip_max
+         self.verbose = verbose
+@@ -350,8 +627,10 @@ class GETA(BaseHybridSparseOptimizer):
+         self.bit_layers = {}  # Store the bit width for each layer
+ 
+         self.diffusion_noise_init = diffusion_noise_init
++        # 噪声倍率: 相对基准 0.5 的倍数。0.5(设计基准)->1.0x, 1.0->2x, 0->不加噪。
++        # 原来这个键只是死参数(噪声公式里没有它), 现在真的进噪声尺度。
++        self.diffusion_noise_ratio = diffusion_noise_ratio
+         self.diffusion_steps = diffusion_steps if diffusion_steps is not None else pruning_steps
+-        self.diffusion_noise_ratio = 0.5
+ 
+         self.logger.info(f"Diffusion SGLD Enabled: Init Noise={self.diffusion_noise_init}")
+ 
+@@ -483,18 +762,25 @@ class GETA(BaseHybridSparseOptimizer):
+                 "early_stop": False,
+             }
+         else:
++            self.rcajs.periods_left = max(
++                1, int(getattr(self, "pruning_periods", 1))
++                - int(self.curr_pruning_period))
++            self.rcajs.total_periods = max(
++                1, int(getattr(self, "pruning_periods", 1)))
+             rcajs_state = self.rcajs.step(
+                 num_pruned_groups=len(self.pruned_group_idxes),
+                 score_dist=global_scores,
+             )
+             # 用 RCAJS 剪枝率计算本次 period 应剪枝的组数
+-            rcajs_adaptive_K = int(math.ceil(
+-                rcajs_state["prune_rate"] * self.total_num_groups))
++            # 用"累计目标 - 已剪"而不是 ceil(rate*n): 后者每期向上取整,
++            # T 期累积会系统性多剪(实测 60 期 46 期就触顶, 后 14 期空转)。
++            rcajs_adaptive_K = self.rcajs.compute_period_budget_groups(
++                self.total_num_groups, len(self.pruned_group_idxes))
+             # 对"剩余到目标的组数"取小, 而不是对固定预算取小。
+             # 原先 min(..., fixed) 在 periods 很大时 (每 epoch 一次) 会把
+             # RCAJS 的余弦速率永久压到线性预算上, 自适应项等于失效。
+             remain_to_target = max(
+-                0, int(self.total_num_groups * self.target_sparsity)
++                0, int(self.total_num_groups * self.rcajs.target_sparsity)
+                 - len(self.pruned_group_idxes))
+             curr_active_num_adaptive = min(rcajs_adaptive_K, remain_to_target)
+ 
+@@ -606,6 +892,9 @@ class GETA(BaseHybridSparseOptimizer):
+                 ]
+ 
+     def commit_redundant_idxes(self):
++        # 这里是真的动了结构(通道置零), BN 的 running stats 从这一刻起才失配。
++        # 置位后由训练侧在 eval 前重估一次, 而不是每期盲重估(后者会抹掉滑动平均)。
++        self._bn_recalib_needed = True
+         for group in self.param_groups:
+             if group["is_prunable"] and not group["is_auxiliary"]:
+                 group["pruned_idxes"].extend(group["active_redundant_idxes"].copy())
+@@ -648,6 +937,49 @@ class GETA(BaseHybridSparseOptimizer):
+ 
+             return is_quantize, quantized_weight
+ 
++    def _log_redundant_norm(self, param_group, t):
++        """诊断: 冗余组 vs 存活组的幅度比(按 group 的语义维度测, 不是 dim0)。
++
++        γ 生效时冗余组应逐步趋近 0; ratio 长期停在 1 附近说明衰减没打在该打的地方。
++        """
++        # 开关关闭时直接返回: 这里每 20 步对每个 group 跑一遍 abs().mean(),
++        # 只靠 handler 层过滤只能省掉 print, 省不掉这些 tensor 运算和字符串拼装。
++        if not _log_on("gamma"):
++            return
++        idx = param_group["active_redundant_idxes"]
++        if not idx:
++            return
++        ratios = []
++        with torch.no_grad():
++            for p_name, p, p_transform in zip(
++                    param_group["p_names"], param_group["params"],
++                    param_group["p_transform"]):
++                if "weight" not in p_name or p.dim() < 2 or "quant" in p_name:
++                    continue
++                _dim = 1 if (p_transform == TensorTransform.TRANSPOSE and p.dim() >= 2) else 0
++                _n = p.shape[_dim]
++                # 【口径修复】用累积衰减集合: 当期 active 集合每 20 步换一批新通道,
++                # 在它上面测 ratio 永远≈1, 看不到衰减是否累积。
++                _acc = self.__dict__.get("_decay_track", {}).get(p_name)
++                _idx = sorted(set(int(x) for x in idx)
++                              | (set(int(x) for x in _acc) if _acc else set()))
++                _idx = [x for x in _idx if 0 <= x < _n]
++                keep_idx = [k2 for k2 in range(_n) if k2 not in _idx]
++                if not keep_idx or not _idx:
++                    continue
++                _t = p.data.transpose(0, 1) if _dim == 1 else p.data
++                red = _t[_idx].abs().mean().item()
++                kep = _t[keep_idx].abs().mean().item()
++                ratios.append(red / max(kep, 1e-12))
++        if not ratios:
++            return
++        rs = sorted(ratios)
++        self.logger.info(
++            f"[DACO][GAMMA] step={self.num_steps} t={t} gamma={self.gamma:.4e} "
++            f"n_param={len(rs)} ratio_min={rs[0]:.3e} median={rs[len(rs) // 2]:.3e} "
++            f"max={rs[-1]:.3e} n_gt_half={sum(1 for r in rs if r > 0.5)}"
++        )
++
+     def compute_gamma_d(self, param_group, active_redundant_idxes, bit_range):
+         t_quant = None
+         qm_list = []
+@@ -678,7 +1010,9 @@ class GETA(BaseHybridSparseOptimizer):
+                         t_quant = p.data
+                     if "q_m_wt" in p_name:
+                         q_m = p.data
+-                        qm_list.append(q_m.item())
++                        # 不在逐层循环里 .item(): 每层一次 D2H 同步, 22 个量化层
++                        # 就是每步 22 次强制同步; q_m 保持张量, 调用点一次性取 max。
++                        qm_list.append(q_m.detach().reshape(-1))
+                     if "weight" in p_name:
+                         weight = p.data
+             for p_name, p, p_transform in zip(
+@@ -755,7 +1089,12 @@ class GETA(BaseHybridSparseOptimizer):
+         eta = 0.999
+         zeta = 0.9
+         forget_rate = 1.0
+-        if torch.mean(flatten_clip).item() < 1e-8:
++        # 修复: 这里原本用有符号均值 mean(flatten_clip), 冗余组本来就是幅值近对称的小权重,
++        # 有符号均值天然≈0, 于是 forget_rate 恒被置 0 -> γ 全程为 0 -> period 内的
++        # 逐步衰减完全没发生, period 末 commit 退化成硬切(实测 ratio 恒≈1, val 0.89->0.17)。
++        # 判据应看幅值: 只有当冗余块真的全是 0 时才跳过。
++        _all_zero_block = torch.mean(flatten_clip.abs()).item() < 1e-8
++        if _all_zero_block:
+             forget_rate = 0.0
+         else:
+             if torch.isinf(cosine_similarity_clip) or torch.isnan(
+@@ -789,14 +1128,30 @@ class GETA(BaseHybridSparseOptimizer):
+                 )
+                 forget_rate = 0.0
+ 
++        # 修复: γ 的设计本意是 1/(D-t) 的几何衰减(Σ_t 1/(D-t) = H_D, 连乘后剩 1/D),
++        # 但 cos<0 分支给出的是 -(1-eta)*lr*grad/clip 量级(实测 1e-4~3e-3),
++        # 390 步累计只有百分之几, 冗余通道压不下去, period 末照样是硬切。
++        # 这里给 γ 兜一个几何衰减下限, 让它至少按计划的节奏走完。
++        _t_in = (self.num_steps - self.start_pruning_step) % max(
++            1, self.pruning_period_duration)
++        _gamma_floor = 1.0 / float(max(1, self.pruning_period_duration - _t_in))
++        # 冗余块已经全零(例如续训后重剪到已剪过的组)时不能兜下限: forget_rate 抬到 >0
++        # 会走到下面的除法分支, flatten_res_norm≈0 让 d_quant 变 -inf,
++        # while d_quant < d_quant_lower 里 /0.8 原地不动 —— 实测直接挂死 4 分钟无输出。
++        if forget_rate < _gamma_floor and not _all_zero_block:
++            forget_rate = _gamma_floor
++
+         # Determine d_quant range
+         bit_width_lower = bit_range[0]
+         bit_width_upper = bit_range[1]
++        # qm_list 现为逐层 q_m 张量: 一次 abs-max 覆盖全部层, 不再逐层 .item()。
++        # _d_quant_helper 的张量分支全程在设备上算并返回 0 维张量(不做同步)。
++        qm_max = torch.cat(qm_list).abs().max().reshape(())
+         d_quant_upper = self._d_quant_helper(
+-            bit_width_lower, max(np.abs(qm_list)), t_quant
++            bit_width_lower, qm_max, t_quant
+         )
+         d_quant_lower = self._d_quant_helper(
+-            bit_width_upper, max(np.abs(qm_list)), t_quant
++            bit_width_upper, qm_max, t_quant
+         )
+ 
+         # Safeguard mechanism for d_quant
+@@ -813,6 +1168,13 @@ class GETA(BaseHybridSparseOptimizer):
+             while d_quant < d_quant_lower:  # Avoid quant step size d being too small.
+                 forget_rate = forget_rate * 0.8
+                 d_quant = d_quant / 0.8
++                # 非有限值(-inf/nan)除以 0.8 不会变, 原来的 while 会永久打转; 这里兜住。
++                if not torch.isfinite(d_quant):
++                    self.logger.warning(
++                        f"[DACO][GAMMA] step={self.num_steps} d_quant={d_quant} 非有限, "
++                        f"回退 d_quant_lower")
++                    d_quant = d_quant_lower
++                    break
+             d_quant = min(
+                 d_quant_upper, d_quant
+             )  # Avoid quant step size d being too large.
+@@ -1198,8 +1560,8 @@ class GETA(BaseHybridSparseOptimizer):
+         # Determine the bit range projection for weights
+         if (
+             self.num_steps >= self.start_projection_step
+-            and self.num_steps <= self.start_pruning_step
+-            and self.start_projection_step != self.start_pruning_step
++            and self.num_steps <= self.start_pruning_step + self.pruning_steps
++            and self.projection_period_duration != 0  # 量化与剪枝可并行: joint 段内按 projection_period 降档
+         ):
+             if (
+                 self.num_steps - self.start_projection_step - 1
+@@ -1209,16 +1571,21 @@ class GETA(BaseHybridSparseOptimizer):
+                 # --- [DACO - RCAJS] 位宽自适应触发判断 ---
+                 # 当 φ_b > φ_b_threshold 时，触发一次额外 bit reduction
+                 bit_adaptive_triggered = self.rcajs.update_bit_adaptive(
+-                    self.bit_layers, max_bit=int(self.max_bit_wt)
++                    self.bit_layers, max_bit=int(self.max_bit_wt),
++                    allow_repeat=(getattr(self, "bit_schedule", "step") == "auto"),
+                 )
+                 if bit_adaptive_triggered:
+                     self.max_bit_wt = max(self.max_bit_wt - self.bit_reduction, self.min_bit_wt)
+                     self.logger.info(
+                         f"[DACO][RCAJS] projection bit_adaptive triggered: max_bit_wt={self.max_bit_wt}"
+                     )
++                elif getattr(self, "bit_schedule", "step") == "step":
++                    # 原实现此处也减 bit_reduction 且没有 min_bit_wt 钳制: 于是 phi_b
++                    # 阈值形同虚设(phi_b 从未越阈, 位宽仍每期 -1, 直到撞上下限)。
++                    self.max_bit_wt = max(self.max_bit_wt - self.bit_reduction, self.min_bit_wt)
+                 else:
+-                    self.max_bit_wt = self.max_bit_wt - self.bit_reduction
+-                self.min_bit_wt = self.min_bit_wt
++                    # bit_schedule="auto": 不越阈就维持上限, 只有 phi_b 触发才降档
++                    pass
+ 
+         # Partition groups into important and redundant groups
+         if (
+@@ -1282,6 +1649,8 @@ class GETA(BaseHybridSparseOptimizer):
+                         f"diffusion_steps={self.diffusion_steps}"
+                     )
+                 if decay_factor > 1e-6:
++                    # ratio 是"相对基准 0.5"的倍率(见 __init__): 0.5 等价 1.0x, 保持历史量级
++                    _noise_mult = float(getattr(self, "diffusion_noise_ratio", 0.5) or 0.0) / 0.5
+                     for p_name, p in zip(group["p_names"], group["params"]):
+                         if p.grad is None: continue
+ 
+@@ -1289,14 +1658,14 @@ class GETA(BaseHybridSparseOptimizer):
+                         if "t_quant" in p_name or "q_m_wt" in p_name:
+                             current_lr = group["lr_quant"]
+ 
+-                            noise_scale = current_lr * self.diffusion_noise_ratio * decay_factor * 0.1
++                            noise_scale = self.diffusion_noise_init * float(p.data.std().clamp(min=1e-8)) * decay_factor * 0.1 * _noise_mult
+                         elif "d_quant" in p_name:
+                             # d_quant 是后面解析解算出来的，加噪会被覆盖，所以跳过
+                             continue
+                         else:
+                             # 普通权重
+                             current_lr = group["lr"]
+-                            noise_scale = current_lr * self.diffusion_noise_ratio * decay_factor
++                            noise_scale = self.diffusion_noise_init * float(p.data.std().clamp(min=1e-8)) * decay_factor * _noise_mult
+ 
+                         # B. 注入噪声
+                         if noise_scale > 1e-9:
+@@ -1322,7 +1691,10 @@ class GETA(BaseHybridSparseOptimizer):
+                     group, active_redundant_idxes, [self.min_bit_wt, self.max_bit_wt]
+                 )
+                 self.gamma, self.d_quant = gamma, d_quant
+-                if self.pruning_period_duration != 0 and t == 0:
++                if self.pruning_period_duration != 0 and (self.num_steps % 20 == 0 or t == 0):
++                    self._log_redundant_norm(group, t)
++                if (self.pruning_period_duration != 0 and t == 0
++                        and _log_on("gamma")):
+                     self.logger.info(
+                         f"[DACO][GAMMA] step={self.num_steps} gamma={gamma:.4e} d_quant={d_quant:.4e} "
+                         f"max_bit_wt={self.max_bit_wt} min_bit_wt={self.min_bit_wt}"
+@@ -1336,46 +1708,106 @@ class GETA(BaseHybridSparseOptimizer):
+                         with torch.no_grad():
+                             group["params"][i].copy_(d_quant)
+ 
++                # 【性能】d_quant 栅格与具体参数无关: 原实现放在逐参数循环里, 每个参数都
++                # 重新扫一遍 group 参数并 .item() 一次(约 20+ 次 GPU 强制同步/步)。
++                # 提到循环外算一次, 取值完全相同(d_quant_wt 在本循环内不会被改写)。
++                _dq_group = None
++                for _n2, _p2 in zip(group["p_names"], group["params"]):
++                    if "d_quant_wt" in _n2:
++                        _v2 = _p2.detach().abs().flatten()
++                        if _v2.numel() > 0:
++                            _dq_group = float(_v2.mean().item())
++                            if _dq_group <= 0:
++                                _dq_group = None
++                        break
++
+                 for p_name, p, p_transform in zip(
+                     group["p_names"], group["params"], group["p_transform"]
+                 ):
+                     if p_name not in group["grad_variant"]:
+                         continue
+ 
++                    # 【修复】group 维度不在参数 dim0: p_transform==TRANSPOSE 时
++                    # tensor_transformation 走 permute(1,0,...), group 维是参数的 dim1
++                    # (conv 是输入通道, fc 是 dim1)。原来直接 p.data[idx] 打在 dim0 上,
++                    # γ 衰减打偏, 冗余组幅度不变(period 末 ratio≈1), commit 又按正确
++                    # 语义置零 -> 等价硬切。这里统一转到 group 语义的视图再操作。
++                    _transposed = (p_transform == TensorTransform.TRANSPOSE and p.dim() >= 2)
++                    _w = p.data.transpose(0, 1) if _transposed else p.data
++                    _dbg_on = (_log_on("decay")
++                               and self.pruning_period_duration != 0
++                               and self.num_steps % 20 == 0
++                               and p_transform != TensorTransform.NO_PRUNE
++                               and len(active_redundant_idxes) > 0)
++                    if _dbg_on:
++                        _pre = _w[active_redundant_idxes].abs().mean().item()
++
++                    # 冗余通道正在被移除, 先掐掉它的梯度, 否则 GD 每步把 w 拉回
++                    if (p_transform != TensorTransform.NO_PRUNE
++                            and len(active_redundant_idxes) > 0):
++                        _gv = group["grad_variant"][p_name]
++                        if _gv is not None and _gv.dim() >= 1:
++                            try:
++                                _gv_t = _gv.transpose(0, 1) if _transposed else _gv
++                                _gv_t[active_redundant_idxes] = 0
++                            except IndexError:
++                                pass
++
++                    # 【性能】栅格已在 group 级算好, 这里只取用
++                    _dq = _dq_group
+                     # Add redundant info removal term
+                     is_quantize, quantize_weight = self.quantize_weight(group, p_name)
+-                    if p_transform != TensorTransform.NO_PRUNE:
+-                        if is_quantize:
+-                            p.data[active_redundant_idxes] = (
+-                                p.data[active_redundant_idxes]
+-                                - gamma * quantize_weight.data[active_redundant_idxes]
+-                            )
++                    # 【修复】衰减集合必须单调累积: active 集合每 identify 间隔(20 步)就会
++                    # 换一批, 只在当期集合上衰减等于每批最多衰减 20 步, 累积乘积≈0.95,
++                    # 到期末冗余组幅度几乎不减 -> 等价于期末硬切。这里把曾经冗余过的组
++                    # 全部记住, 每步一起衰减, 才能形成真正的"摊开到 step"的软化。
++                    _decay_idx = None
++                    if (p_transform != TensorTransform.NO_PRUNE
++                            and len(active_redundant_idxes) > 0):
++                        _dt = self.__dict__.setdefault("_decay_track", {})
++                        _set = _dt.setdefault(p_name, set())
++                        _set.update(int(i) for i in active_redundant_idxes)
++                        _decay_idx = torch.tensor(sorted(_set),
++                                                  device=p.device, dtype=torch.long)
++                    if p_transform != TensorTransform.NO_PRUNE and _decay_idx is not None:
++                        if is_quantize and quantize_weight is not None:
++                            _qw = (quantize_weight.data.transpose(0, 1)
++                                   if _transposed else quantize_weight.data)
++                            _step = gamma * _qw[_decay_idx].abs()
++                            if _dq is not None:
++                                _step = torch.clamp(_step, min=_dq)
++                            _w[_decay_idx] = (_w[_decay_idx]
++                                             - _qw[_decay_idx].sign() * _step)
+                         else:
+-                            p.data[active_redundant_idxes] = (
+-                                p.data[active_redundant_idxes]
+-                                - gamma * p.data[active_redundant_idxes]
+-                            )
++                            _w[_decay_idx] = (1.0 - gamma) * _w[_decay_idx]
++                    if _dbg_on:
++                        _dec = _w[active_redundant_idxes].abs().mean().item()
++                        self.logger.info(
++                            f"[DACO][DECAY] step={self.num_steps} param={p_name} "
++                            f"gamma={gamma:.3e} pre={_pre:.4e} post_decay={_dec:.4e} "
++                            f"decay_ratio={_dec / max(_pre, 1e-12):.4e}"
++                        )
++
+ 
+                     # --- [DACO - DGD] 重要组量化蒸馏引导 (论文 Eq.12) ---
+-                    # 论文公式: 对重要组添加 γ₁ * Φ_res 量化蒸馏损失
+-                    # 其中 Φ_res 是量化残差 (weight - quantized_weight)
+-                    # 此处实现为: 对重要组施加量化引导，使其趋向量化后的表示
+                     important_idxes = group["important_idxes"]
+-                    if p_transform != TensorTransform.NO_PRUNE and len(important_idxes) > 0:
+-                        if is_quantize:
+-                            # 重要组量化引导系数 γ₁ = γ * 0.5（冗余组的一半）
+-                            gamma_guided = gamma * 0.5
+-                            # 量化残差: 原始 - 量化
+-                            quant_residual = (
+-                                p.data[important_idxes]
+-                                - quantize_weight.data[important_idxes]
+-                            )
+-                            # 安全边际 c: 残差过大时衰减
+-                            residual_norm = torch.norm(quant_residual, p=2)
+-                            safety_margin = min(1.0, 1.0 / (residual_norm.item() + 1e-6))
+-                            p.data[important_idxes] -= (
+-                                gamma_guided * safety_margin * quant_residual
+-                            )
++                    if (p_transform != TensorTransform.NO_PRUNE
++                            and len(important_idxes) > 0
++                            and is_quantize and quantize_weight is not None):
++                        gamma_guided = gamma * 0.5
++                        _qw_i = (quantize_weight.data.transpose(0, 1)
++                                 if _transposed else quantize_weight.data)
++                        quant_residual = _w[important_idxes] - _qw_i[important_idxes]
++                        residual_norm = torch.norm(quant_residual, p=2)
++                        # 【性能】原 min(1.0, 1.0/(residual_norm.item()+1e-6)) 每步每参数
++                        # 一次强制同步; 改张量 clamp, 语义等价, 仅标量精度由 float64 变
++                        # float32(相对差异 ~1e-7, 不改变判据与更新方向)。
++                        safety_margin = torch.clamp(
++                            1.0 / (residual_norm + 1e-6), max=1.0
++                        )
++                        _w[important_idxes] -= (
++                            gamma_guided * safety_margin * quant_residual
++                        )
+ 
+                     # Add stochastic gradient term for non-quantization parameters
+                     if (
+@@ -1384,6 +1816,13 @@ class GETA(BaseHybridSparseOptimizer):
+                         and "q_m" not in p_name
+                     ):
+                         p.data.add_(group["grad_variant"][p_name], alpha=-group["lr"])
++                        if _dbg_on:
++                            _gd = _w[active_redundant_idxes].abs().mean().item()
++                            self.logger.info(
++                                f"[DACO][DECAY] step={self.num_steps} param={p_name} "
++                                f"post_gd={_gd:.4e} gd_ratio={_gd / max(_dec, 1e-12):.4e} "
++                                f"net_ratio={_gd / max(_pre, 1e-12):.4e}"
++                            )
+ 
+                     # Tackle auxiliary params
+                     for ng_id, offset in group["auxiliary_ngs"]:
+@@ -1400,7 +1839,12 @@ class GETA(BaseHybridSparseOptimizer):
+             self.fix_pruned_groups_as_zeros(group)
+ 
+         if self.pruning_period_duration != 0:
+-            if self.num_steps >= self.start_pruning_step and t == self.pruning_period_duration - 1:
++            # cooldown 段必须结构冻结: 识别阶段(L1366)已按 curr_pruning_period < pruning_periods
++            # 拦住了, 但 commit 处原先没有同样保护 -> 冷却期每期仍会把剩余的
++            # active_redundant 逐个 commit 掉, "压缩完只做 finetune"不成立。
++            if (self.num_steps >= self.start_pruning_step
++                    and self.curr_pruning_period < self.pruning_periods
++                    and t == self.pruning_period_duration - 1):
+                 self.commit_redundant_idxes()
+ 
+     def compute_metrics(self):
+diff --git a/only_train_once/quantization/quant_layers.py b/only_train_once/quantization/quant_layers.py
+index 3604934..bd0d028 100644
+--- a/only_train_once/quantization/quant_layers.py
++++ b/only_train_once/quantization/quant_layers.py
+@@ -1,6 +1,7 @@
+ import logging
+ import math
+ import os
++from contextlib import contextmanager
+ from enum import Enum
+ from typing import Callable, Tuple, Union
+ 
+@@ -8,6 +9,30 @@ import torch
+ import torch.nn as nn
+ 
+ 
++# ---------------------------------------------------------------------------
++# 量化旁路(soft 前向)
++# ---------------------------------------------------------------------------
++# 背景: 量化层的 forward 里现算 fake-quant(weight = self.quantize_weight(self.weight)),
++# 所以 self.weight 里存的是**潜在全精度权重**。这意味着"同一份权重、只关掉量化"的
++# 前向是天然可得的 —— 这正是 MGD/S2H 要的 soft 侧: 与 hard 侧同权重、同 BN, 只差
++# 量化落差。全局默认关闭, 不改任何既有路径的行为。
++_QUANT_BYPASS = {"on": 0}
++
++
++@contextmanager
++def quant_bypass():
++    """在此上下文内, 量化层的 forward 直接用潜在权重, 跳过 fake-quant。"""
++    _QUANT_BYPASS["on"] += 1
++    try:
++        yield
++    finally:
++        _QUANT_BYPASS["on"] -= 1
++
++
++def quant_bypass_active():
++    return _QUANT_BYPASS["on"] > 0
++
++
+ class NanInGradientError(Exception):
+     def __init__(self, message):
+         self.message = message
+@@ -626,7 +651,7 @@ class QuantizeLinear(nn.Linear, QuantizeMixin):
+         return quant_linear
+ 
+     def forward(self, input_: torch.Tensor) -> torch.Tensor:
+-        weight = self.quantize_weight(self.weight)
++        weight = self.weight if quant_bypass_active() else self.quantize_weight(self.weight)
+         if self.quant_mode == QuantizationMode.WEIGHT_AND_ACTIVATION:
+             input_ = self.quantize_act(input_)
+         return nn.functional.linear(input_, weight, self.bias)
+@@ -706,7 +731,7 @@ class QuantizeConv2d(nn.Conv2d, QuantizeMixin):
+         return quant_conv2d
+ 
+     def forward(self, input_: torch.Tensor) -> torch.Tensor:
+-        weight = self.quantize_weight(self.weight)
++        weight = self.weight if quant_bypass_active() else self.quantize_weight(self.weight)
+         if self.quant_mode == QuantizationMode.WEIGHT_AND_ACTIVATION:
+             input_ = self.quantize_act(input_)
+         return nn.functional.conv2d(
+diff --git a/only_train_once/quantization/quant_model.py b/only_train_once/quantization/quant_model.py
+index 517804f..b367ff3 100644
+--- a/only_train_once/quantization/quant_model.py
++++ b/only_train_once/quantization/quant_model.py
+@@ -2,16 +2,123 @@ import logging
+ import math
+ from typing import Dict, Union
+ 
++import torch
+ import torch.nn as nn
+ 
+-from .quant_layers import LAYER_TO_QUANTLAYER, QuantizationMode, QuantizationType
++from .quant_layers import LAYER_TO_QUANTLAYER, QuantizeMixin, QuantizationMode, QuantizationType
+ 
+ """
+-The model_to_quantize_model supports 
++The model_to_quantize_model supports
+     - both weight and activation quantization
+     - both linear quantization (no t) and nonlinear quantization (yes t)
++
++注意激活量程: initialize_quant_layer 只从权重推 q_m/d_quant, 对
++quant_mode=WEIGHT_AND_ACTIVATION 会把"权重 max"当激活量程用(二者常差 1~2 个数量级),
++于是激活在 SymQuantizerLinear.forward 里被大面积饱和 —— resnet20 实测仅量化
++(零剪枝) val_acc 89.67% -> 10.00%, 10000 张测试图全判成同一类。
++转换后必须调用 calibrate_activation_quant(或给 model_to_quantize_model 传 calib_loader)
++用真实前向把 q_m_act / d_quant_act 重设到激活尺度。
+ """
+ 
++
++def _act_quant_layers(model: nn.Module):
++    """取出所有做了激活量化的 QuantizeMixin 模块。"""
++    return [(n, m) for n, m in model.named_modules()
++            if isinstance(m, QuantizeMixin)
++            and m.quant_mode == QuantizationMode.WEIGHT_AND_ACTIVATION]
++
++
++@torch.no_grad()
++def calibrate_activation_quant(
++    model: nn.Module,
++    data_iter,
++    num_batches: int = 8,
++    num_bits: int = 16,
++    logger=None,
++) -> Dict[str, Dict[str, float]]:
++    """用真实前向重设激活量程(q_m_act / d_quant_act)。
++
++    做法: 先临时把激活量化关掉(quant_mode -> WEIGHT_ONLY), 让前向跑 FP32 激活,
++    用 pre-hook 记下每层输入的 |x| 最大值, 再按 d = qmax / (2^(bits-1) - 1) 重设参数。
++    量程与激活同尺度后不再有饱和; 位宽由 d/qmax 反算, 与 num_bits 一致。
++
++    Args:
++        model: 已转换过的量化模型
++        data_iter: 产出 (x, y) 或 x 的可迭代对象(张量在内部搬到模型所在设备)
++        num_batches: 校准用几个 batch
++        num_bits: 激活量化位宽(要与转换时的 num_bits 一致)
++        logger: 可选 logging.Logger
++
++    Returns:
++        {层名: {"act_absmax": ..., "q_m_act": ..., "d_quant_act": ...}}
++    """
++    layers = _act_quant_layers(model)
++    if not layers:
++        return {}
++
++    dev = next(model.parameters()).device
++    # 转换会把层换成新构造的模块, 器件可能不一致; 校准是纯前向, 先统一到同一设备
++    model.to(dev)
++    ranges = {}
++    saved_mode = {}
++    handles = []
++
++    def _mk(name):
++        def hook(_module, inputs):
++            if not inputs:
++                return
++            x = inputs[0]
++            if not torch.is_tensor(x) or x.numel() == 0:
++                return
++            v = float(x.detach().abs().max())
++            if v > ranges.get(name, 0.0):
++                ranges[name] = v
++        return hook
++
++    for name, m in layers:
++        saved_mode[name] = m.quant_mode
++        m.quant_mode = QuantizationMode.WEIGHT_ONLY   # 校准期用 FP32 激活
++        handles.append(m.register_forward_pre_hook(_mk(name)))
++
++    was_training = model.training
++    model.eval()
++    seen = 0
++    try:
++        for batch in data_iter:
++            x = batch[0] if isinstance(batch, (tuple, list)) else batch
++            model(x.to(dev, non_blocking=True))
++            seen += 1
++            if seen >= num_batches:
++                break
++    finally:
++        for h in handles:
++            h.remove()
++        for name, m in layers:
++            m.quant_mode = saved_mode[name]
++        model.train(was_training)
++
++    denom = float(2 ** (num_bits - 1) - 1)
++    out = {}
++    for name, m in layers:
++        qmax = ranges.get(name, 0.0)
++        if qmax <= 0.0:
++            continue
++        m.q_m_act.data.fill_(qmax)
++        m.d_quant_act.data.fill_(qmax / denom)
++        out[name] = {"act_absmax": qmax, "q_m_act": qmax, "d_quant_act": qmax / denom}
++
++    if logger is not None:
++        if out:
++            vals = sorted(out.items(), key=lambda kv: kv[1]["act_absmax"])
++            logger.info(
++                "激活量程校准: %d/%d 层, act_absmax in [%.4f(%s), %.4f(%s)], %d batch",
++                len(out), len(layers), vals[0][1]["act_absmax"], vals[0][0],
++                vals[-1][1]["act_absmax"], vals[-1][0], seen)
++        else:
++            logger.warning("激活量程校准失败: 没有采到任何激活幅度")
++    return out
++
++
+ def model_to_quantize_model(
+     model: nn.Module,
+     d_quant_init: float = 1e-4,
+@@ -21,6 +128,8 @@ def model_to_quantize_model(
+     num_bits: int = 16,
+     quant_type: Union[QuantizationType, str] = QuantizationType.SYMMETRIC_NONLINEAR,
+     quant_mode: Union[QuantizationMode, str] = QuantizationMode.WEIGHT_ONLY,
++    calib_loader=None,
++    calib_batches: int = 8,
+ ) -> nn.Module:
+     """Convert model layers to quantized versions.
+ 
+@@ -33,6 +142,8 @@ def model_to_quantize_model(
+         num_bits: Number of bits for quantization
+         quant_type: Type of quantization (linear or nonlinear)
+         quant_mode: Mode of quantization (weight-only or weight+activation)
++        calib_loader: 可选; 给了就用真实前向校准激活量程(W+A 下强烈建议传)
++        calib_batches: 校准用 batch 数
+ 
+     Returns:
+         Modified model with quantized layers.
+@@ -79,6 +190,15 @@ def model_to_quantize_model(
+             converted_layers += 1
+ 
+     logger.info(f"Converted {converted_layers} layers to quantized versions")
++    if quant_mode == QuantizationMode.WEIGHT_AND_ACTIVATION:
++        if calib_loader is not None:
++            calibrate_activation_quant(model, calib_loader, num_batches=calib_batches,
++                                       num_bits=num_bits, logger=logger)
++        else:
++            logger.warning(
++                "激活量化未校准: q_m_act 仍是按权重 max 初始化的, 激活会被大面积饱和 "
++                "(实测可把 val_acc 从 0.90 压到 0.10); 建议传 calib_loader, 或在转换后手动 "
++                "调用 calibrate_activation_quant")
+     return model
+ 
+ 
+diff --git a/train.py b/train.py
+index 5ebf053..93c4f55 100644
+--- a/train.py
++++ b/train.py
+@@ -103,6 +103,14 @@ _LOG_FH = None
+ _LOG_PATH = None
+ _PENDING = []   # 日志文件尚未打开时先缓存, 开档后按序补打
+ 
++# 日志开关: 这些 tag 走 _log() 直写(不经过 logging), SwitchFilter 正则管不到,
++# 所以在入队前按 tag 短路。默认档位见 only_train_once/utils/log_switches.py。
++_LOG_TAG_SWITCH = {
++    "PHI": "phi", "BIT": "bit", "PRUNE": "prune", "BN": "bn",
++    "DISTILL": "distill", "DACF": "dacf",
++}
++_LOG_SW_ON = None   # 惰性绑定 log_switches.on, 未初始化时不过滤
++
+ 
+ def open_log(path):
+     global _LOG_FH, _LOG_PATH
+@@ -124,6 +132,17 @@ def close_log():
+ 
+ 
+ def _log(tag, msg):
++    global _LOG_SW_ON
++    if _LOG_SW_ON is None:
++        try:
++            from only_train_once.utils.log_switches import on as _sw_on
++            _LOG_SW_ON = _sw_on
++        except Exception:
++            _LOG_SW_ON = False
++    if _LOG_SW_ON:
++        _sw = _LOG_TAG_SWITCH.get(tag)
++        if _sw is not None and not _LOG_SW_ON(_sw):
++            return
+     if _LOG_FH is None:
+         _PENDING.append((tag, msg))
+         return
+@@ -195,6 +214,11 @@ PAPER_DEFAULTS = dict(
+     max_bit_wt=16,
+     min_bit_act=2,
+     max_bit_act=16,
++    # 位宽上限下降方式: "step" 每期无条件降(原行为) / "auto" 只有 phi_b 越阈才降
++    bit_schedule="step",
++    # 固定权重位宽: 非 None 时覆盖 min/max_bit_wt 并关闭 bit_reduction,
++    # 让量化只学 scale/zero-point, 不再发生 16->14->12... 的自动降档。
++    fixed_bit_wt=None,
+     phi_b_threshold=0.9,
+     phi_a_threshold=0.9,   # 激活位宽渐进收缩阈值 (与 phi_b 独立)
+     kappa=0.5,
+@@ -202,12 +226,19 @@ PAPER_DEFAULTS = dict(
+     beta_p=1.0,
+     diffusion_noise_init=1e-4,
+     diffusion_noise_ratio=0.5,
++    # 重要性分数归一化口径: "global"(原版, 全模型单次 Frobenius) / "layer"(每层各自归一)
++    score_norm="global",
++    # 位宽降档限速: cap=单期 max_bit_wt 最大降幅(整数 bit, None=不限制), interval=两次降档最少间隔期数
++    bit_drop_cap=None,
++    bit_drop_interval=1,
+ )
+ 
+ # 第3章蒸馏开关组: 由 yaml 的 distill 块解析而来; None 表示本次运行不启用蒸馏
+ DISTILL_CFG = None
+ # 运行时实例: 真正执行三项损失/约束的对象; 只在 joint 段挂载
+ DISTILL_RUNTIME = None
++# I5 有效秩探针(只读): 由 distill.diagnostics.effective_rank 装配, 默认关闭
++_REFF_STATE = {"on": False, "every": 50, "p_star": 0.9, "path": "", "last": None}
+ 
+ 
+ # Baseline: 硬投影, 关闭 RCAJS 自适应 / MCSS / DGD
+@@ -224,7 +255,7 @@ BASELINE_OVERRIDE = dict(
+ )
+ 
+ 
+-def set_seed(seed, deterministic=False):
++def set_seed(seed, deterministic=False, benchmark=False):
+     random.seed(seed)
+     np.random.seed(seed)
+     torch.manual_seed(seed)
+@@ -234,9 +265,12 @@ def set_seed(seed, deterministic=False):
+         torch.backends.cudnn.deterministic = True
+         torch.backends.cudnn.benchmark = False
+     else:
+-        # 输入尺寸固定(32x32), benchmark 会自动挑选最快的 conv 算法。
+-        # 只影响 kernel 选择, 不改变数值结果。
+-        torch.backends.cudnn.benchmark = True
++        # 旧注释"benchmark 只影响 kernel 选择, 不改变数值结果"是错的: cudnn 会在
++        # implicit-gemm 与 winograd 之间按实测耗时切换, 两者求和顺序不同 -> 同 seed
++        # 两次运行的数值会分叉。实测(0.4+8bit, 同配置两跑): ep1-35 的 val 中位偏差
++        # 0.88pt、最大 1.8pt, 并在 ep36 的 commit 事件上分别"崩 / 不崩"(13.9pt)。
++        # 对照实验要可比, 默认固定 kernel 选择; 需要极致速度时 --cudnn-benchmark 显式打开。
++        torch.backends.cudnn.benchmark = bool(benchmark)
+ 
+ 
+ def _seed_worker(worker_id):
+@@ -441,8 +475,34 @@ def build_model(model_name, device, quant_mode="weight_and_activation",
+ # ===========================================================================
+ # 优化器构建
+ # ===========================================================================
++
++def _calibrate_act_quant(model, loader, batches=8, tag="QUANT"):
++    """按真实前向重设激活量程。
++
++    initialize_quant_layer 只有权重信息, quant_mode=W+A 时把"权重的 max"当激活量程,
++    而激活幅度通常大 1~2 个数量级 -> SymQuantizerLinear.forward 里大面积饱和。
++    resnet20 实测: 仅量化(零剪枝) 89.67% -> 10.00%, 10000 张图全判成同一类。
++    这里用 FP32 激活跑少量 batch 量出每层 |x| 的 max, 重设 q_m_act / d_quant_act。
++    """
++    try:
++        from only_train_once.quantization.quant_model import calibrate_activation_quant
++        r = calibrate_activation_quant(model, loader, num_batches=int(batches), num_bits=16)
++        if r:
++            v = sorted(r.values(), key=lambda d: d["act_absmax"])
++            _log(tag, f"激活量程校准: {len(r)} 层, act_absmax ∈ [{v[0]['act_absmax']:.4f}, "
++                      f"{v[-1]['act_absmax']:.4f}]")
++        else:
++            _log(tag, "激活量程校准: 没有采到激活幅度(量程仍为权重尺度)")
++        return r
++    except Exception as e:                       # 校准不该把训练打断, 但要吼一声
++        _log(tag, f"激活量程校准失败({type(e).__name__}: {e}); "
++                  f"继续用权重尺度初始化, 激活会被大面积饱和")
++        return {}
++
++
+ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
+                     variant="adam", lr=1e-3, lr_quant=1e-3, weight_decay=1e-4,
++                    first_momentum=None,
+                     importance_criteria="default", projection_periods=1,
+                     projection_steps=1, pruning_steps=1):
+     """mode: 'baseline' | 'daco'
+@@ -452,9 +512,25 @@ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
+     必须用 adam (官方 README 推荐) 的自适应缩放才能稳定; 用 sgd 会第一步就爆炸
+     -> 量化层 forward 退化 -> acc 恒为随机水平。这是此前"量化层失效"的根因。
+     """
++    # fixed_bit_wt: 把权重位宽钉死, 不参与 bit_reduction / phi_b 降档。
++    # 做法是同时把 min/max_bit_wt 设为同一个值: GETA 的 d_quant clamp
++    # 上下界都由这两个值算, 相等时位宽无法再变; bit_reduction 置 0 只是
++    # 让 train.py 的 phi 调度器也没有可降的空间。
++    fixed_bit = PAPER_DEFAULTS.get("fixed_bit_wt")
++    if fixed_bit is not None:
++        fixed_bit = int(fixed_bit)
++        if not (2 <= fixed_bit <= 16):
++            raise ValueError(f"compression.fixed_bit_wt 必须在 [2,16], got {fixed_bit}")
++        PAPER_DEFAULTS["min_bit_wt"] = fixed_bit
++        PAPER_DEFAULTS["max_bit_wt"] = fixed_bit
++        PAPER_DEFAULTS["bit_reduction"] = 0
++        _log("CONFIG", f"fixed_bit_wt={fixed_bit}: 权重位宽锁定, "
++                       f"min=max={fixed_bit}, bit_reduction=0")
++
+     oto = OTO(model=model, dummy_input=dummy.to(device))
+     params = dict(
+         variant=variant,
++        first_momentum=first_momentum,
+         lr=lr,
+         lr_quant=lr_quant,
+         weight_decay=weight_decay,
+@@ -470,6 +546,7 @@ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
+         max_bit_wt=PAPER_DEFAULTS["max_bit_wt"],
+         min_bit_act=PAPER_DEFAULTS["min_bit_act"],
+         max_bit_act=PAPER_DEFAULTS["max_bit_act"],
++        bit_schedule=PAPER_DEFAULTS.get("bit_schedule", "step"),
+         importance_score_criteria=importance_criteria,
+         verbose="True",
+         device=device,
+@@ -487,10 +564,12 @@ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
+         opt._mcss_smooth_factor = float(cfg["kappa"])
+         opt._mcss_history_window = PAPER_DEFAULTS["W"]
+         opt._mcss_kappa = float(cfg["kappa"])
++        opt.score_norm = str(cfg.get("score_norm", "global") or "global")
+         _log("DACO", f"RCAJS beta_p={cfg['beta_p']} "
+                      f"phi_b={cfg['phi_b_threshold']} phi_a={cfg.get('phi_a_threshold')} "
+                      f"| MCSS kappa={cfg['kappa']} W={cfg['W']} "
+-                     f"| DGD noise={cfg['diffusion_noise_init']}")
++                     f"| DGD noise={cfg['diffusion_noise_init']} "
++                     f"| score_norm={cfg.get('score_norm', 'global')}")
+     else:
+         _log("COMPAT", "原版框架: 无 RCAJS/MCSS/DGD, 走纯 GETA 行为")
+     return oto, opt
+@@ -507,8 +586,40 @@ def refresh_bit_layers(opt):
+     return bit_layers
+ 
+ 
++def enforce_fixed_bit(opt, fixed_bit=None):
++    """把每个量化层的 d_quant_wt 钉到 fixed_bit 对应的值。
++
++    只靠 min_bit_wt=max_bit_wt 还不够: pruned conv/shortcut 的 q_m 在 step 内
++    还会被更新, 个别层会在 clamp 之外留下 7.x bit。这里在每步 opt.step()
++    之后按当前 q_m/t_quant 重算并覆盖 d_quant_wt, 保证日志和推理都是精确 8 bit。
++    """
++    if fixed_bit is None:
++        return
++    fixed_bit = int(fixed_bit)
++    for group in opt.param_groups:
++        names = group.get("p_names") or []
++        params = group.get("params") or []
++        for i, name in enumerate(names):
++            if not name.endswith("d_quant_wt"):
++                continue
++            base = name[:-len("d_quant_wt")]
++            q_idx = t_idx = None
++            for j, other in enumerate(names):
++                if other == base + "q_m_wt":
++                    q_idx = j
++                elif other == base + "t_quant_wt":
++                    t_idx = j
++            if q_idx is None:
++                continue
++            q_m = params[q_idx].data
++            t_quant = params[t_idx].data if t_idx is not None else None
++            d = opt._d_quant_helper(fixed_bit, q_m, t_quant)
++            params[i].data.copy_(d)
++
++
+ def rcajs_phi_scheduler(opt, phi_b_threshold, bit_reduction, min_bit_wt,
+-                        phi_a_threshold=None, min_bit_act=2):
++                        phi_a_threshold=None, min_bit_act=2,
++                        bit_drop_cap=None, bit_drop_interval=1):
+     """渐进位宽收缩: 权重 (phi_b) 与激活 (phi_a) 各自独立触发。
+ 
+     返回 (wt_triggered, act_triggered)。
+@@ -534,9 +645,19 @@ def rcajs_phi_scheduler(opt, phi_b_threshold, bit_reduction, min_bit_wt,
+                 below += 1
+     ratio_wt = below / total if total else 0.0
+     if total > 0 and ratio_wt > phi_b_threshold and opt.max_bit_wt > min_bit_wt:
+-        opt.max_bit_wt = max(int(opt.max_bit_wt) - int(bit_reduction),
+-                             int(min_bit_wt))
+-        wt_hit = True
++        # 限速: 实测崩因是位宽单期骤降 >=1 bit(0.4+恒定8bit 不崩, 8.7->7.68 崩),
++        # 见 docs/ANALYSIS_ACC_DROP.md 10:25。cap/interval 默认不启用, 只作保护旋钮。
++        _step = int(bit_reduction)
++        if bit_drop_cap is not None:
++            _step = min(_step, max(1, int(bit_drop_cap)))
++        _pid = int(getattr(opt, "curr_pruning_period", -1))
++        _last = int(getattr(opt, "_bit_drop_last_period", -(10 ** 9)))
++        if _pid - _last >= int(bit_drop_interval):
++            opt.max_bit_wt = max(int(opt.max_bit_wt) - _step, int(min_bit_wt))
++            opt._bit_drop_last_period = _pid
++            wt_hit = True
++        elif int(bit_drop_interval) > 1:
++            _log("BIT", "位宽降档被 interval 拦住: 距上次 %d 期 < %d" % (_pid - _last, int(bit_drop_interval)))
+ 
+     # --- 激活侧 phi_a ---
+     act_hit = False
+@@ -557,7 +678,7 @@ def rcajs_phi_scheduler(opt, phi_b_threshold, bit_reduction, min_bit_wt,
+ 
+     # 每 epoch 一行, 供敏感性分析和排查 (φ 是否真的越过阈值)
+     _log("PHI", f"n_wt={total} phi_wt={ratio_wt:.3f}/{phi_b_threshold} "
+-                f"max_wt={opt.max_bit_wt} | n_act={total_a if phi_a_threshold is not None else 0} "
++                f"max_wt={opt.max_bit_wt} cap={bit_drop_cap} iv={bit_drop_interval} | n_act={total_a if phi_a_threshold is not None else 0} "
+                 f"phi_act={ratio_act:.3f}/{phi_a_threshold} max_act={opt.max_bit_act}")
+ 
+     return wt_hit, act_hit
+@@ -573,6 +694,11 @@ def configure_training_schedule(opt, warmup_epochs, joint_epochs, steps_per_epoc
+     opt.start_pruning_step = start_step
+     opt.pruning_steps = joint_steps
+     opt.pruning_period_duration = max(1, joint_steps // max(opt.pruning_periods, 1))
++    # 量化与剪枝同时进行: 位宽降档也铺在 joint 段里, 否则 projection_period_duration
++    # 恒为 1(config 里 projection_steps=1), 一启用就把 max_bit_wt 一次砸到底。
++    opt.projection_steps = joint_steps
++    opt.projection_periods = max(1, int(opt.pruning_periods))
++    opt.projection_period_duration = max(1, joint_steps // max(opt.projection_periods, 1))
+     opt.diffusion_steps = joint_steps
+ 
+     # ---- 剪枝预算数组 (累计取整, 保证最后一步刚好剪到 target) ----
+@@ -611,7 +737,7 @@ def configure_training_schedule(opt, warmup_epochs, joint_epochs, steps_per_epoc
+ # 训练 / 验证
+ # ===========================================================================
+ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
+-                    runtime=None, progress=0.0):
++                    runtime=None, progress=0.0, phase=None):
+     """单个 epoch。runtime 只在 joint 段生效(压缩进行中才有"教师"可谈)。"""
+     model.train()
+     total_loss, correct, total = 0.0, 0, 0
+@@ -620,6 +746,34 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
+     use_prof = os.environ.get("GETA_PROFILE") == "1"
+     prof = {k: 0.0 for k in ("data", "fwd", "extra", "bwd", "opt", "proj")}
+     t_last = time.perf_counter()
++
++    # timeline 采集: GETA_TIMELINE=<epoch> 时只在指定那一期采(wait 10 + warmup 5 + active 15 步),
++    # 导出 chrome trace。profiler 自身会拖慢, 所以默认完全不采、也只采一个 epoch。
++    _tl_ep = os.environ.get("GETA_TIMELINE", "").strip()
++    _tl_path = None
++    _tl_prof = None
++    if _tl_ep and str(epoch) in [x.strip() for x in _tl_ep.split(",")]:
++        _tl_path = os.environ.get("GETA_TIMELINE_PATH") or \
++            os.path.join(os.getcwd(), "timeline_ep%d.json" % epoch)
++        _tl_prof = torch.profiler.profile(
++            activities=[torch.profiler.ProfilerActivity.CPU,
++                        torch.profiler.ProfilerActivity.CUDA],
++            record_shapes=True,
++            schedule=torch.profiler.schedule(wait=10, warmup=5, active=15, repeat=1),
++            on_trace_ready=lambda _p: _p.export_chrome_trace(_tl_path))
++        _tl_prof.start()
++        print("    [TIMELINE] ep%d 开始采集 -> %s" % (epoch, _tl_path), flush=True)
++
++    # I1 蒸馏课程: 把"当前剪枝比例"递给蒸馏运行时, 让它按压缩进度门控蒸馏强度。
++    # 每期取一次即可(剪枝比例按压缩周期变化, 不是逐步变化), 代价可以忽略。
++    # 实际剪枝比例必须从 pruned_group_idxes / total_num_groups 算。
++    # prune_budget=fixed 时 geta.py 的 fixed 分支不会更新 rca.js.current_sparsity
++    # （它恒为 0.0），旧写法会让 decision.gate 永远看到 0 -> gate 永远不触发。
++    _total_groups = int(getattr(opt, "total_num_groups", 0) or 0)
++    _num_pruned = len(getattr(opt, "pruned_group_idxes", []))
++    _sp_now = (_num_pruned / max(_total_groups, 1)) if _total_groups > 0 else None
++    _compress = {"sparsity": _sp_now} if _sp_now is not None else None
++
+     for bi, (X, y) in enumerate(loader):
+         if use_prof:
+             prof["data"] += time.perf_counter() - t_last
+@@ -636,7 +790,7 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
+         if runtime is not None:
+             # 三项里只有 decision/feature 是损失; weight 在 opt.step() 之后做投影。
+             # 传带梯度的 out(而不是 detach), 让 ref 位复用主前向, 少跑一遍学生前向。
+-            extra, stats = runtime.extra_loss(X, y, out)
++            extra, stats = runtime.extra_loss(X, y, out, compress=_compress, phase=phase)
+             if extra is not None:
+                 loss = loss + extra
+         if use_prof:
+@@ -650,6 +804,7 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
+             prof["bwd"] += time.perf_counter() - t0
+             t0 = time.perf_counter()
+         opt.step()
++        enforce_fixed_bit(opt, PAPER_DEFAULTS.get("fixed_bit_wt"))
+         if use_prof:
+             torch.cuda.synchronize()
+             prof["opt"] += time.perf_counter() - t0
+@@ -670,6 +825,26 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
+             torch.cuda.synchronize()
+             prof["proj"] += time.perf_counter() - t0
+             t_last = time.perf_counter()
++        if _tl_prof is not None:
++            _tl_prof.step()
++
++        # I5 有效秩(只读诊断): 每 every_steps 步算一次, 写 jsonl 并挂进本步统计。
++        # 明确不改任何决策——它只回答"压缩到这一步, 权重还剩多少有效维度"。
++        if _REFF_STATE.get("on") and bi % _REFF_STATE["every"] == 0:
++            try:
++                from only_train_once.utils.effective_rank import model_effective_rank
++                pr, r90, nl = model_effective_rank(model, _REFF_STATE["p_star"])
++                stats["r_eff"] = pr
++                stats["r_eff_p"] = r90
++                _REFF_STATE["last"] = (pr, r90)
++                with open(_REFF_STATE["path"], "a", encoding="utf-8") as _fh:
++                    _fh.write('{"epoch": %d, "step": %d, "r_eff": %.4f, '
++                              '"r_eff_pstar": %.2f, "layers": %d, "p_star": %s}\n'
++                              % (epoch, bi, pr, r90, nl, _REFF_STATE["p_star"]))
++            except Exception as _e:
++                _REFF_STATE["on"] = False
++                _log("DISTILL", "[R_EFF] 计算失败, 已关闭探针: %r" % (_e,))
++
+         if bi % 100 == 0:
+             print(f"    Ep{epoch} [{bi}/{len(loader)}] loss={loss.item():.4f} "
+                   f"acc={correct/total:.4f}", flush=True)
+@@ -684,10 +859,50 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
+                 _log("DISTILL", f"ep{epoch} step{bi} " + " ".join(
+                     f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}"
+                     for k, v in stats.items()))
++
++    if _tl_prof is not None:
++        _tl_prof.stop()
++        print("    [TIMELINE] 已导出 %s" % _tl_path, flush=True)
++        try:
++            tbl = _tl_prof.key_averages().table(sort_by="cuda_time_total", row_limit=14)
++            for _line in tbl.splitlines():
++                print("    [TIMELINE] " + _line, flush=True)
++        except Exception as _e:
++            print("    [TIMELINE] 汇总失败: %r" % (_e,), flush=True)
++
+     return total_loss / total, correct / total
+ 
+ 
+ @torch.no_grad()
++@torch.no_grad()
++def reset_bn_stats(model, loader, device, batches=120):
++    """用真实前向重估 BN running stats (momentum=None 表示直接累计)。
++
++    训练中压缩(剪枝置零 + 量化)会让激活分布突变, 而 eval 用动量累积的旧统计,
++    这是"压缩后 val 立刻崩、train acc 却仍很高"的直接原因。
++    实测(feas_rcajs ep2): 原样 0.1306 -> 重估后 0.4602。
++    """
++    bns = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
++    if not bns:
++        return 0
++    for m in bns:
++        m.reset_running_stats()
++        m.momentum = None
++    was_training = model.training
++    model.train()
++    n = 0
++    for x, _ in loader:
++        model(x.to(device))
++        n += 1
++        if n >= batches:
++            break
++    for m in bns:
++        m.momentum = 0.1
++
++    model.train(was_training)
++    return n
++
++
+ def evaluate(model, loader, criterion, device):
+     model.eval()
+     total_loss, correct, total = 0.0, 0, 0
+@@ -845,6 +1060,32 @@ def _flush_epoch_artifacts(args, mode, history, prototypes_seq):
+         print(f"  [WARN] 增量落盘失败: {e}", flush=True)
+ 
+ 
++def _rcajs_state(rc):
++    """把 RCAJS 控制器的可续训字段打平成 dict; 无控制器时返回 None。
++
++    不存这些字段时, 续训后 current_sparsity 会停在 0, 于是
++    delta_p = target - 0 恒为最大值, rate 直接顶到上限, 等于一期把预算花完。
++    """
++    if rc is None:
++        return None
++    import math
++    _pk = getattr(rc, "prev_kl_div", None)
++    _pk_out = None
++    if isinstance(_pk, (int, float)):
++        _pk_out = float(_pk) if math.isfinite(float(_pk)) else None
++    return {
++        "current_sparsity": float(getattr(rc, "current_sparsity", 0.0) or 0.0),
++        "curr_pruning_rate": float(getattr(rc, "curr_pruning_rate", 0.0) or 0.0),
++        "early_stopped": bool(getattr(rc, "early_stopped", False)),
++        "prev_kl_div": _pk_out,
++        "kl_history": [float(x) for x in (getattr(rc, "kl_history", None) or [])
++                       if isinstance(x, (int, float))],
++        "bit_layers_below_max_count": int(getattr(rc, "bit_layers_below_max_count", 0) or 0),
++        "bit_layers_total_count": int(getattr(rc, "bit_layers_total_count", 0) or 0),
++        "bit_reduction_triggered": bool(getattr(rc, "bit_reduction_triggered", False)),
++    }
++
++
+ def _save_ckpt(path, model, opt, scheduler, epoch, history, prototypes_seq,
+                total_epochs=None):
+     """保存可续训的完整状态。
+@@ -864,6 +1105,22 @@ def _save_ckpt(path, model, opt, scheduler, epoch, history, prototypes_seq,
+             "second": getattr(opt, "second_moment_grads", {}),
+         },
+         "num_steps": getattr(opt, "num_steps", 0),
++        # 剪枝账本: 期号/位宽表/已剪组。不存的话续训时 curr_pruning_period 从 0 重数,
++        # cosine 头部预算(约 9 组)会在第一个 period 一次性放出来, spars 直接跳 2 个点。
++        # max_bit_wt 也必须存: 它是"逐次降档"后的当前上限, 缺了会重置成 16,
++        # 于是 phi_b = below_max/total = 1.0 > 0.9, 续训第一期就误触发一次降档(实测 bauto 中招)。
++        "opt_prune": {
++            "curr_pruning_period": getattr(opt, "curr_pruning_period", 0),
++            "bit_layers": dict(getattr(opt, "bit_layers", {}) or {}),
++            "pruned_group_idxes": list(getattr(opt, "pruned_group_idxes", []) or []),
++            "max_bit_wt": getattr(opt, "max_bit_wt", None),
++            "bit_layers_below_max_count": getattr(opt, "bit_layers_below_max_count", 0),
++            "bit_layers_total_count": getattr(opt, "bit_layers_total_count", 0),
++            "bit_reduction_triggered": getattr(opt, "bit_reduction_triggered", False),
++        },
++        # RCAJS 控制器状态。剪枝账本只记"剪了哪些组", 不记控制器眼里的当前稀疏度;
++        # 缺这段续训后 sparsity=0, delta_p 满格, rate 顶到上限。
++        "opt_rcajs": _rcajs_state(getattr(opt, "rcajs", None)),
+         "history": history,
+         "prototypes": list(prototypes_seq),
+     }, path)
+@@ -902,6 +1159,74 @@ def _resume_from(path, model, opt, scheduler, history, prototypes_seq, device,
+                   f"(动量将从 0 重新估计)", flush=True)
+     opt.num_steps = ck.get("num_steps", opt.num_steps)
+ 
++    # 剪枝账本恢复(对应 _save_ckpt 里的 opt_prune)。老 ckpt 没有这段时,
++    # 按已完成 epoch 推期号(本仓库一期一 epoch), 位宽表从模型的 d_quant/q_m_wt 反读;
++    # 否则 curr_pruning_period 从 0 重数, cosine 头部预算会在第一个 period 集中放出来。
++    _op = ck.get("opt_prune") or {}
++    if _op:
++        opt.curr_pruning_period = int(_op.get("curr_pruning_period", 0))
++        opt.bit_layers = dict(_op.get("bit_layers") or {})
++        opt.pruned_group_idxes = list(_op.get("pruned_group_idxes") or [])
++        if _op.get("max_bit_wt") is not None:
++            opt.max_bit_wt = int(_op["max_bit_wt"])
++        opt.bit_layers_below_max_count = int(_op.get("bit_layers_below_max_count", 0))
++        opt.bit_layers_total_count = int(_op.get("bit_layers_total_count", 0))
++        opt.bit_reduction_triggered = bool(_op.get("bit_reduction_triggered", False))
++        print(f"  [RESUME] 剪枝账本: period={opt.curr_pruning_period} "
++              f"bit_layers={len(opt.bit_layers)} pruned={len(opt.pruned_group_idxes)} "
++              f"max_bit_wt={opt.max_bit_wt}", flush=True)
++    else:
++        _done = int(ck.get("epoch", 0))
++        _periods = getattr(opt, "pruning_periods", 0) or _done
++        opt.curr_pruning_period = min(_done, _periods)
++        try:
++            _bits = {}
++            for _g in opt.param_groups:
++                if _g.get("is_prunable", True):
++                    _bits.update(opt.get_bitwidth_dict(_g))
++            opt.bit_layers = _bits
++            # max_bit_wt 是"逐次降档后的当前上限", 老 ckpt 只能从位宽表反推:
++            # 取实测最大位宽, 否则重置成 16 会让 phi_b=1.0 > 0.9 伪触发一次降档。
++            _wbits = [v.get("weight") for v in _bits.values()
++                      if isinstance(v, dict) and v.get("weight") is not None]
++            if _wbits:
++                opt.max_bit_wt = int(max(_wbits))
++            print(f"  [RESUME] 老 ckpt 无剪枝账本: 期号按 epoch 推为 "
++                  f"{opt.curr_pruning_period}, 位宽表反读 {len(_bits)} 层, "
++                  f"max_bit_wt 反推为 {getattr(opt, 'max_bit_wt', None)}", flush=True)
++        except Exception as _e:
++            print(f"  [RESUME][WARN] 位宽表反读失败({_e}), 保持为空", flush=True)
++
++    # RCAJS 控制器状态恢复: 没有这段时用"已剪组数/总组数"反推,
++    # 这是最可信的兜底(实测续跑日志 sparsity=0.0000 而实际已 0.2946)。
++    _rc = getattr(opt, "rcajs", None)
++    _rs = ck.get("opt_rcajs") or {}
++    if _rc is not None:
++        _rc.total_groups = int(getattr(_rc, "total_groups", 0) or 0)
++        _sp = _rs.get("current_sparsity", None)
++        if _sp is None or float(_sp) <= 0.0:
++            _pruned_n = len(getattr(opt, "pruned_group_idxes", []) or [])
++            _sp = _pruned_n / max(int(getattr(_rc, "total_groups", 1) or 1), 1)
++        _rc.current_sparsity = float(_sp)
++        if _rs.get("curr_pruning_rate") is not None:
++            _rc.curr_pruning_rate = float(_rs["curr_pruning_rate"])
++        _rc.early_stopped = bool(_rs.get("early_stopped", False))
++        _pk = _rs.get("prev_kl_div", None)
++        _rc.prev_kl_div = float(_pk) if _pk is not None else None
++        _klw = int(getattr(_rc, "kl_window_size", 5) or 5)
++        _rc.kl_history = [float(x) for x in (_rs.get("kl_history") or [])][-_klw:]
++        if _rs.get("bit_layers_below_max_count") is not None:
++            _rc.bit_layers_below_max_count = int(_rs["bit_layers_below_max_count"])
++        if _rs.get("bit_layers_total_count") is not None:
++            _rc.bit_layers_total_count = int(_rs["bit_layers_total_count"])
++        if _rs.get("bit_reduction_triggered") is not None:
++            _rc.bit_reduction_triggered = bool(_rs["bit_reduction_triggered"])
++        print(f"  [RESUME] RCAJS: sparsity={_rc.current_sparsity:.4f} "
++              f"rate={_rc.curr_pruning_rate:.4f} early_stopped={_rc.early_stopped} "
++              f"kl_hist={len(_rc.kl_history)}"
++              f"{'' if _rs else ' (ckpt 无 opt_rcajs, 稀疏度按已剪组数反推)'}",
++              flush=True)
++
+     try:
+         scheduler.load_state_dict(ck["scheduler"])
+     except Exception as e:
+@@ -918,7 +1243,8 @@ def _resume_from(path, model, opt, scheduler, history, prototypes_seq, device,
+ 
+ def run_experiment(args, mode):
+     global DISTILL_RUNTIME
+-    set_seed(args.seed, args.deterministic)
++    set_seed(args.seed, args.deterministic,
++             getattr(args, "cudnn_benchmark", False))
+     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+     print(f"\n{'='*70}")
+     print(f"  Experiment: {mode.upper()}  (model={args.model}, "
+@@ -936,6 +1262,18 @@ def run_experiment(args, mode):
+     steps_per_epoch = len(trainloader)
+     _log("DATA", f"train batches={steps_per_epoch} test batches={len(testloader)}")
+ 
++    # BN 重估专用 loader: 无增强(不做 crop/flip), 否则统计被增强噪声摊宽
++    # (abl_bn3 实测: 用带增强 trainloader 重估, ep3 从 0.6969 掉到 0.5164)
++    bn_loader = None
++    if not args.random_data and not getattr(args, "legacy_data", False):
++        _bn_set = _FastCIFARLocal(_resolve_data_dir(args.data_dir), train=True,
++                                  augment=False, mean=args.norm_mean,
++                                  std=args.norm_std)
++        bn_loader = torch.utils.data.DataLoader(
++            _bn_set, batch_size=256, shuffle=False,
++            num_workers=0, pin_memory=True)
++        _log("BN", f"BN 重估 loader: {len(_bn_set)} 张无增强训练图")
++
+     # 热身阶段不量化: 全精度模型先练到高精度, 进 joint 再转成量化模型并重建优化器。
+     # 之前是一开始就 model_to_quantize_model, 于是位宽参数在热身期被一起训,
+     # 实测 100 epoch 从 8.23 漂到 4.55 bit —— 等于拿 4-bit 模型从零学, 精度天花板很低。
+@@ -956,12 +1294,33 @@ def run_experiment(args, mode):
+             init_is_fp32 = not any("d_quant" in str(k) for k in _sd.keys())
+         except Exception:                        # 读不动就让下面的加载逻辑报错
+             init_is_fp32 = False
+-    defer_quant = want_quant and (warmup > 0 or init_is_fp32)
++    # 续训自"量化阶段"的快照时必须按量化模型构造:
++    # ckpt 里有 66 个 d_quant/q_m_*/t_quant_* 键, FP32 壳子 load_state_dict(strict=True)
++    # 直接崩; 就算放宽 strict, 优化器也是按 FP32 参数建的, 量化参数拿不到更新。
++    resume_ckpt_quant = False
++    if getattr(args, "resume_from", None) or getattr(args, "resume", False):
++        _rp = (getattr(args, "resume_from", None)
++               or os.path.join(args.out, "checkpoints",
++                               f"{args.model}_{mode}_latest.pt"))
++        if os.path.exists(_rp):
++            try:
++                _sd = torch.load(_rp, map_location="cpu", weights_only=False)
++                for _k in ("model", "model_state_dict", "state_dict"):
++                    if isinstance(_sd, dict) and isinstance(_sd.get(_k), dict):
++                        _sd = _sd[_k]
++                        break
++                resume_ckpt_quant = any("d_quant" in str(k) for k in _sd.keys())
++            except Exception:                    # 读不动交给 _resume_from 报错
++                resume_ckpt_quant = False
++    defer_quant = want_quant and (warmup > 0 or init_is_fp32) and not resume_ckpt_quant
+     model, dummy = build_model(args.model, device, quant_mode=args.quant_mode,
+                                quantize=not defer_quant)
++    if want_quant and not defer_quant and args.quant_mode != "weight_only":
++        _calibrate_act_quant(model, trainloader,
++                             batches=getattr(args, "quant_calib_batches", 8))
+     log_dir = os.path.join(args.out, "logs", mode)
+     oto, opt = build_optimizer(model, dummy, device, mode, args.epochs, log_dir,
+-                               variant=args.variant, lr=args.lr,
++                               variant=args.variant, lr=args.lr, first_momentum=args.momentum,
+                                lr_quant=args.lr_quant,
+                                weight_decay=args.weight_decay,
+                                importance_criteria=args.importance_criteria,
+@@ -1055,6 +1414,12 @@ def run_experiment(args, mode):
+     # 与 --resume-from 的区别: 后者保留 epoch 计数/优化器/调度器状态, 是真正的接续;
+     # 前者是"新的实验, 旧权重", 压缩期号从第 1 期开始。
+     init_path = getattr(args, "init_from", None)
++    # 续训时绝不能再灌 init_from: 它在 _resume_from 之后执行, 会把续训那个 epoch 的
++    # 量化权重整个盖回"压缩前的高精度起点"。踩过: 续训后 ep24 step0 loss=14.58。
++    if init_path and resume_path:
++        _log("INIT", f"{mode} 续训模式, 跳过 init_from({os.path.basename(init_path)}), "
++                     f"权重来自续训快照")
++        init_path = None
+     if init_path:
+         if not os.path.exists(init_path):
+             raise SystemExit(f"[INIT] --init-from 指定的 {init_path} 不存在")
+@@ -1084,6 +1449,16 @@ def run_experiment(args, mode):
+ 
+     t0 = time.time()
+ 
++    # 只读剪枝诊断探针: 逐 epoch 记录中间输出/权重/量化权重/BN 的变化。
++    # 不参与反传, 失败只打日志; 目前只给 F5 这类"看剪枝过程"的实验开。
++    _PROBE = None
++    _probe_cfg = ((DISTILL_CFG or {}).get("diagnostics") or {}).get("probe") or {}
++    if _probe_cfg.get("enabled"):
++        from only_train_once.diagnostics.prune_probe import PruneProbe
++        _PROBE = PruneProbe(_probe_cfg, device, args.out, log=_log)
++        _log("DIAG", f"prune probe 开启: every={_PROBE.every} epoch, "
++                     f"layers={_PROBE.layers}, path={_PROBE.path}")
++
+     runtime = None
+     runtime_ready = False
+     for ep in range(start_ep, total):
+@@ -1096,14 +1471,18 @@ def run_experiment(args, mode):
+         if defer_quant and ep == warmup and start_ep == 0:
+             from only_train_once.quantization.quant_model import model_to_quantize_model
+             was_training = model.training
++            _calib = (None if args.quant_mode == "weight_only" else trainloader)
+             model = model_to_quantize_model(
+                 model, quant_mode=(QuantizationMode.WEIGHT_ONLY
+                                    if args.quant_mode == "weight_only"
+-                                   else QuantizationMode.WEIGHT_AND_ACTIVATION))
++                                   else QuantizationMode.WEIGHT_AND_ACTIVATION),
++                calib_loader=_calib,
++                calib_batches=int(getattr(args, "quant_calib_batches", 8))
++                if _calib is not None else 0)
+             model = model.to(device)
+             model.train(was_training)
+             oto, opt = build_optimizer(model, dummy, device, mode, joint, log_dir,
+-                                       variant=args.variant, lr=args.lr,
++                                       variant=args.variant, lr=args.lr, first_momentum=args.momentum,
+                                        lr_quant=args.lr_quant,
+                                        weight_decay=args.weight_decay,
+                                        importance_criteria=args.importance_criteria,
+@@ -1114,8 +1493,10 @@ def run_experiment(args, mode):
+                                         prune_shape=shape,
+                                         prune_floor=getattr(args, "prune_floor", 0.0),
+                                         prune_budget=budget, tag=mode)
++            # T_max 必须覆盖 cooldown: 原先只写 joint, 余弦会在压缩结束那一期
++            # 就退到 eta_min, 冷却期等于全程恒定最低 lr, 退火失去意义。
+             scheduler = optim.lr_scheduler.CosineAnnealingLR(
+-                opt, T_max=max(joint, 1) * steps_per_epoch, eta_min=eta_min)
++                opt, T_max=max(joint + cooldown, 1) * steps_per_epoch, eta_min=eta_min)
+             _log("QUANT", f"{mode} 热身结束 -> 转为量化模型({args.quant_mode}), "
+                           f"优化器与余弦调度按 joint 段重建(权重连续)")
+             defer_quant = False
+@@ -1135,26 +1516,92 @@ def run_experiment(args, mode):
+                 log=_log)
+             DISTILL_RUNTIME = runtime
+             _log("DISTILL", f"运行时已挂载于 ep{ep + 1}(joint 起点, 参数锚点即此刻结构)")
++        # I5 有效秩探针装配(只读, 不改训练): 只在蒸馏开 + 该开关打开时生效
++        _er = ((DISTILL_CFG or {}).get("diagnostics") or {}).get("effective_rank") or {}
++        if (DISTILL_CFG and DISTILL_CFG.get("enabled") and _er.get("enabled")
++                and not _REFF_STATE.get("on")):
++            _REFF_STATE.update({
++                "on": True,
++                "every": max(1, int(_er.get("every_steps", 50))),
++                "p_star": float(_er.get("p_star", 0.9)),
++                "path": os.path.join(args.out, "effective_rank.jsonl"),
++            })
++            _log("DISTILL", f"[R_EFF] 有效秩探针开启: every={_REFF_STATE['every']} 步, "
++                            f"p*={_REFF_STATE['p_star']} -> {_REFF_STATE['path']}")
++        if _PROBE is not None:
++            try:
++                _probe_metrics = collect_metrics(opt)
++                _probe_lr = (opt.param_groups[0].get("lr", float("nan"))
++                             if getattr(opt, "param_groups", None) else float("nan"))
++                _PROBE.run(model, testloader, _probe_metrics, ep + 1, phase, _probe_lr)
++            except Exception as e:
++                _log("DIAG", f"probe failed at ep{ep + 1}: {type(e).__name__}: {e}")
++        if runtime is not None:
++            runtime.set_epoch(ep + 1)
+         t_ep = time.time()
++        # 蒸馏在 joint 与 cooldown 段都保留: 教师是压缩前的 FP32 ep100(val 0.8967),
++        # 冷却期用它继续监督有助于把精度修回来。结构冻结由剪枝侧保证
++        # (commit 加了 curr_pruning_period < pruning_periods, active 集合恒空 -> γ 不衰减)。
+         tr_loss, tr_acc = train_one_epoch(
+             model, opt, trainloader, criterion, device, ep+1, scheduler,
+             runtime=runtime,
+-            progress=min(1.0, (ep - warmup + 1) / max(joint, 1)) if joint else 0.0)
++            progress=min(1.0, (ep - warmup + 1) / max(joint, 1)) if joint else 0.0,
++            phase=phase)
+         if phase == "joint" and mode != "baseline" and hasattr(opt, "rcajs"):
+             wt_hit, act_hit = rcajs_phi_scheduler(
+                 opt, cfg["phi_b_threshold"],
+                 PAPER_DEFAULTS["bit_reduction"],
+                 PAPER_DEFAULTS["min_bit_wt"],
+                 phi_a_threshold=cfg.get("phi_a_threshold"),
+-                min_bit_act=PAPER_DEFAULTS["min_bit_act"])
++                min_bit_act=PAPER_DEFAULTS["min_bit_act"],
++                bit_drop_cap=PAPER_DEFAULTS.get("bit_drop_cap"),
++                bit_drop_interval=PAPER_DEFAULTS.get("bit_drop_interval", 1))
+             if wt_hit or act_hit:
+                 _log("BIT", f"{mode} ep{ep + 1} 位宽下台阶 "
+                             f"max_bit_wt{'↓' if wt_hit else '='}"
+                             f"{opt.max_bit_wt} "
+                             f"max_bit_act{'↓' if act_hit else '='}"
+                             f"{opt.max_bit_act}")
++        # BN 统计只在"结构真的变了"(commit)之后才失配, 所以按事件触发而不是每期重估。
++        # 对照证据(abl_bn3 每期重估 120): ep3 0.5164 vs abl_grid3 0.6969 —— 每期用
++        # momentum=None 直接累计, 会把训练中一直在更新的 running stats 整个覆盖成
++        # "当前权重下的精确统计", 反而丢掉滑动平均的平滑作用, 越到后期越吃亏。
++        # 现在只在 commit 后做一次, 且用无增强图(bn_loader) + 300 batch 提统计量精度,
++        # 重估后 reset_bn_stats 内部已把 momentum 恢复成 0.1。
++        #
++        # 例外: cooldown 段结构已经冻结、commit 永不触发, 事件型重估等于整段失效;
++        # 而 cooldown 的 lr 仍在最高档, 支集固定 + 量化权重下激活分布会持续漂移,
++        # running stats 只能靠 momentum=0.1 的滑动平均去追, 追不上就出现
++        # "train 稳、val 崩" 的假崩(实测 C0-B8 ep53 0.3584; RKD-B8 ep51 0.5525 -> ep53 0.2273)。
++        # 所以给 cooldown 单独开一条开关, 按 epoch 用同样的无增强 bn_loader 重估。
++        _bn_event = (phase == "joint"
++                     and getattr(opt, "_bn_recalib_needed", False))
++        _bn_cooldown = (phase == "cooldown"
++                        and bool(getattr(args, "bn_recalib_cooldown", False)))
++        if (_bn_event or _bn_cooldown) and not getattr(args, "no_bn_recalib", False):
++            _n_bn = reset_bn_stats(
++                model, bn_loader or trainloader, device,
++                batches=int(getattr(args, "bn_recalib_batches", 300)))
++            opt._bn_recalib_needed = False
++            if _n_bn:
++                _tag = "commit 后" if _bn_event else "cooldown 期"
++                _log("BN", f"{mode} ep{ep + 1} {_tag} BN 重估({_n_bn} batch) 后 eval")
+         v_loss, v_acc = evaluate(model, testloader, criterion, device)
+         m = collect_metrics(opt)
++        # 每期回传可观测量给 RCAJS 减速守卫（acc 用百分点、bit 用平均位宽）。
++        # 守卫默认关闭；配置 compression.prune_guard.enabled 后才生效。
++        _rj = getattr(opt, "rcajs", None)
++        if _rj is not None:
++            if not getattr(_rj, "_guard_configured", False):
++                _rj.configure_guard_from_args(args)
++                _rj._guard_configured = True
++            _pid = getattr(opt, "curr_pruning_period", -1)
++            _rj.report_signal("acc", v_acc * 100.0, period=_pid)
++            _rj.report_signal("bit", m.get("avg_wb", 0.0), period=_pid)
++        if runtime is not None:
++            runtime.flush_teacher_signals(
++                ep + 1, student_acc=tr_acc,
++                sparsity=m.get("group_sparsity"), val_acc=v_acc)
+         # 提取类别原型
+         protos = extract_class_prototypes(model, testloader, device, feat_target,
+                                           max_samples=args.prototypes_max_samples)
+@@ -1270,6 +1717,7 @@ _YAML_TO_ARG = {
+     "warmup_epochs": "warmup_epochs", "cooldown_epochs": "cooldown_epochs",
+     "seed": "seed", "out": "out",
+     "ckpt_every": "ckpt_every", "lr": "lr", "variant": "variant",
++    "momentum": "momentum",
+     "lr_eta_min_ratio": "lr_eta_min_ratio",
+     "prune_shape": "prune_shape", "prune_floor": "prune_floor",
+     "prune_budget": "prune_budget", "root": "root",
+@@ -1282,6 +1730,8 @@ _YAML_TO_ARG = {
+     # 续训: 允许写在 yaml 里, 这样"起一个实验=改 yaml"成立(命令行 --resume-from 优先级更高)
+     "resume_from": "resume_from", "resume": "resume",
+     "init_from": "init_from",
++    # cooldown 段 BN 重估开关: 结构冻结后 commit 不触发, 事件型重估会整段失效
++    "bn_recalib_cooldown": "bn_recalib_cooldown",
+ }
+ 
+ # yaml 里允许出现但不是顶层标量的块
+@@ -1385,6 +1835,24 @@ def _apply_config(p):
+     for k in ("random_data", "quick_test", "legacy_data"):
+         if dbg.get(k) is not None:
+             defaults[k] = bool(dbg[k])
++    # 日志开关: debug.log 段控制 DACO 各子系统诊断日志的档位(info/debug/off)。
++    # 这一步只是"把档位写进注册表", 调用点用 on() 短路, 关闭时不拼字符串。
++    try:
++        from only_train_once.utils.log_switches import setup as _log_setup
++        from only_train_once.utils.log_switches import current as _log_current
++        _log_setup(dbg)
++        # 把开关装成 logging Filter: 关闭的 [DACO][TAG] 日志在 handler 层就被挡住,
++        # 不必逐个调用点改代码, 也不会因为某处漏改而刷屏。
++        try:
++            from only_train_once.utils.log_switches import install_all as _log_install
++            _log_install()
++        except Exception:
++            pass
++        _tab = _log_current()
++        print("[CONFIG] 日志开关: " + " ".join(
++            "%s=%s" % (k, v) for k, v in sorted(_tab.items()) if v != "info"), flush=True)
++    except Exception as _e:
++        _log("CONFIG", "[WARN] 日志开关初始化失败, 按默认档位: %s" % _e)
+ 
+     # 未识别的顶层键会被静默忽略(历史坑: resume_from 曾写在 yaml 里没生效), 这里显式点名
+     unknown = [k for k in cfg if k not in _YAML_TO_ARG and k not in _YAML_BLOCKS]
+@@ -1403,6 +1871,17 @@ def _apply_config(p):
+     if comp_unknown:
+         _log("CONFIG", f"[WARN] compression 块有未识别的键, 已忽略: {sorted(comp_unknown)}")
+ 
++    # 固定位宽要在落盘 run_config.yaml 之前生效, 否则快照里会留下
++    # max_bit_wt=16 与 fixed_bit_wt=8 并存的矛盾配置。
++    fixed_bit = PAPER_DEFAULTS.get("fixed_bit_wt")
++    if fixed_bit is not None:
++        fixed_bit = int(fixed_bit)
++        if not (2 <= fixed_bit <= 16):
++            p.error(f"compression.fixed_bit_wt 必须在 [2,16], got {fixed_bit}")
++        PAPER_DEFAULTS["min_bit_wt"] = fixed_bit
++        PAPER_DEFAULTS["max_bit_wt"] = fixed_bit
++        PAPER_DEFAULTS["bit_reduction"] = 0
++
+     # baseline 的覆盖项也可写进 yaml, 保证"纯 GETA"的关断配置有记录
+     bo = cfg.get("baseline_override") or {}
+     bo_applied = {}
+@@ -1486,6 +1965,8 @@ def main():
+                    help="优化器变体。必须用 adam: GETA 量化参数梯度量级 ~1e9, "
+                         "sgd 会一步爆炸导致量化层 forward 退化")
+     p.add_argument("--lr", type=float, default=1e-3, help="权重学习率 (adam 下 1e-3)")
++    p.add_argument("--momentum", type=float, default=0.0,
++                   help="SGD 一阶动量(标准 CIFAR 配方 0.9); adam 下忽略")
+     p.add_argument("--lr-eta-min-ratio", type=float, default=0.01,
+                    dest="lr_eta_min_ratio",
+                    help="余弦退火终点 = lr * 该比例 (默认 0.01 -> 1e-5)。"
+@@ -1530,6 +2011,8 @@ def main():
+     p.add_argument("--num-workers", type=int, default=4)
+     p.add_argument("--seed", type=int, default=1)
+     p.add_argument("--deterministic", action="store_true")
++    p.add_argument("--cudnn-benchmark", action="store_true", dest="cudnn_benchmark",
++                   help="允许 cudnn 自动选 conv 算法(更快, 但同 seed 两次运行数值不可比)")
+     p.add_argument("--quick-test", action="store_true",
+                    help="1 epoch, 无 warmup (验证链路)")
+     p.add_argument("--random-data", action="store_true",

@@ -1,0 +1,210 @@
+﻿# 2026-11-25
+
+## 09:20 复盘旧方法 + R18 续训起跑（从 ep3）
+
+- 复盘成文：`docs/METHOD_REVIEW_2026-11-25.md`（三层机制对齐 + 三条线进展表 + "训练中压缩"包装方案 + 五个会被打的点）。
+- 记忆偏差更正：特征层是 **MGD**（遮 50% 学生通道重建教师特征，MSE），不是 KL；KL 在 logits 层（`ref_kl/sample_w`）；**投影只在参数层**，logits 侧重算的是样本权重 w。
+- 关键判断不变：蒸馏在 0.3 线是"**前段有效、后段有害**"的时变约束（gap 0.05 +0.5 → 0.297 −7.5，关断 6 期 +2.25pt），包装必须写"稳定器"而不是"涨点"。
+- 新发现：`abl_sp03_sgd_fp92_b8_160ep`（FP190 起点 + 固定 8bit）ep2 出 3.3e4 尖峰、ep6 炸到 4.2e7 / val 0.1005，`w_step_ema` 1.8e7。倾向"FP32→8bit 激活量化转换 + SGD 1e-2"，待 6 期小臂定位；在该结论出来前，0.3 线不能按"固定 8bit = +2.2pt"排期。
+- R18：11-23 的 30 期臂 ep3 就断了（只剩 latest.pt），今天从 ep3 续，`configs/base_img1k_resnet18_fp32_30ep_resume.yaml`，PID 29644，09:20:12，[RESUME] 全部接上（lr 4.878e-02 / num_steps 60054），剩 27 期 ≈ 16h。
+- 下一步：R18 跑着不动；GPU 空窗后按队列顺序先做 8bit 尖峰定位（6min/6 期），再 gate 同起点对照。
+
+## 09:33 用户改口径：停 R18，改跑 CIFAR 完整链路 150 期
+
+- R18/ImageNet 30 期续训按用户要求叫停（只跑了 13min、ep4 中断；ep3 ckpt 还在，随时可续）。理由：15h 太长，本机不值。
+- 新臂 `configs/full_cifar_150ep_w30j100c20.yaml`（PID 9800）：30 warmup(FP，从零) + 100 joint(渐进压缩，rcajs 134 组) + 20 cooldown；lr 0.1 SGD cosine、wd 5e-4、bit auto 4~16、weight_only；三路蒸馏 + gate cosine@0.15 + feature decay + eps_auto(×8/cap0.3)；ckpt_every 1 便于随时 `--resume-from` 看中点效果。
+- 教师池换成 `warmup_sgd200`（FP 0.9304 轨迹）+ bauto ep2/ep10，避免用旧 warmup_fp（0.8967）。
+- 盯点：warmup 末 val、joint 首期（量化转换 + lr 重置 + gate 满强度）是否尖峰、cooldown 是否回抬；若 joint 首期掉 >5pt 则把 lr 砍半重起（warmup ckpt 每期都留，成本约 10min）。
+
+## 10:20 SOW 回来了：R18 warmup 停在 ep3、09:44 的 lr002 续训臂崩、根因是续训跳过量化转换（已修）
+
+- 环境：SOW 重新上线（08:0x 前掉线 3 轮后恢复）。**当前没有任何 python 进程在跑，GPU 空闲**（788MiB / 1% util）。
+- 11-23 那支 `base_img1k_resnet18_fp32_30ep`（PID 29384）实际死在 **ep4 的 [3300/20018]**，最后一条 EPOCH 是 ep3（23:27:15，2130s，val 0.3734）；进程随机器下线一起消失，无 traceback、无显存泄漏痕迹。`ckpt_every: 5` 导致 ep1~4 全部没有周期快照，只剩 `resnet18_imagenet_baseline_latest.pt`（ep3 末）。
+- 09:33 起的 `full_cifar_150ep_w30j100c20`（PID 9800，从零）跑到 ep36：warmup 30 期 val 只有 **0.7865**（lr 全程 0.09~0.10，只有 30 期，收敛不足）；**ep31 joint 首期 loss 185.36 / val 0.1809**（FP→量化 9.73bit + lr 重置到 0.1），ep32~35 在 0.57 徘徊后掉到 0.4216。09:43 被叫停（口径是"joint 首期掉 >5pt 就把 lr 砍半"）。
+- 09:44 起 `..._lr002`（从 ep30 ckpt 续、lr 0.002）**joint 第一步即崩**：`geta.py:1228 torch.cat(qm_list)` 空列表。根因是 `train.py` 的 FP→量化转换入口写成 `if defer_quant and ep == warmup and start_ep == 0`，**续训路径根本不转换**，模型一直是 FP32、量化参数不存在。不是 geta.py 的锅，但它会把"没量化的压缩"静默跑到底，比崩更危险。
+- 已修：`train.py` 去掉 `start_ep == 0` + 转换后硬校验 `d_quant_wt`（找不到直接中止）；`geta.py` 的 `torch.cat` 加空列表兜底 WARN。AST OK、lone LF = 0。
+- 判断：crash 是运气好，静默无量化的风险更高；**重起前必须先看到 joint 首期 `bit` 列是非 16 值**。
+- 下一步（等用户点头，不自己起）：① lr002 臂重启（现成配置，修完即可跑）；② 若还尖峰，把 joint 首 lr 降到 0.01~0.02 或前 3 期关 gate；③ 决策层短臂把 g4 改 g16，主推 margin/ranked。
+
+## 10:23 结合 loss 调 lr：joint 从 0.1 改 0.02，重起后续跑
+
+- **ep31 崩点**：warmup(30ep, lr0.1 cosine) 日志末 0.7865，进 joint 首期 val **0.1809**、epoch loss 185、`w_step_ema`0.51、`w_dev_max`91、eps 撞 cap。→ 不是量化转换（weight_only，bit 起始 9.7），是 **lr 0.1 在 joint 太高**。
+- **warmup 真实终点 0.8851**：用 init_from 把 ep30 ckpt 重新测一期得 0.8851（日志 0.7865 是训练期 eval 偏低），说明 30 期 lr0.1 的 FP 段本身合格。
+- **工程坑**：`resume_from` FP ckpt 到 joint 崩 `torch.cat(qm_list) 空列表`（转换了模型却没重建 optimizer）。正解 `init_from`（epoch 归零、优化器全新、warmup 1 再进 joint）。这条写进台账。
+- **新臂** `configs/full_cifar_150ep_joint_lr002.yaml`（PID 27156）：init_from ep30 + lr0.02 + joint100 + cooldown20 = 121 期，45s/期，ETA 11:50；前 8 期 val 0.868~0.879、loss 1.09~1.39、spars 0.029、bit 7.4、`r_eff`29.4、eps 0.06~0.10 正常。
+- 下一条判据：spars>0.15 与 cooldown 段；若末段 <0.86 再试 lr0.01。
+
+## 11:05 单臂跑到 ep68 全程稳；gate 在 0.15 归零后决策+表征整段关掉只掉 0.22pt；落了归零快路径
+
+- 进度：`full_cifar_150ep_joint_lr002`（PID 27156）**ep68/121**，val 0.8751、spars 0.2098、bit 6.82、46s/期，GPU 4.6GB/81%，ETA 约 11:45。另两条目录（w30j100c20 / lr002 旧）仍是死的，没有重启。
+- 对 10:23 那节的**收窄**：那条臂（含 09:33 那支 bit 起始 9.73）走的都是 `init_from`（epoch 归零、start_ep=0），撞的是**正常转换入口**，绕开了 resume_from 被修的路径。所以昨夜去掉 `start_ep == 0` 那处修复**至今没有真跑验证**；"这条臂 bit 正常"不能当成"那处修复已验证"。
+- gate 自然实验（新）：spars 越过 0.15 后 `decision.gate` 余弦归零、`feature.schedule`(decay[0,0.15]) 同时归零 → 决策层+表征层两条通道整段无梯度，只剩 `ref_kl(sample_w)` 独立项。ep34（spars 0.1205）0.8773 → ep63（0.2098）0.8751，**29 期 -0.22pt**，同期压缩还在加深 → 重压缩段蒸馏的边际贡献≈0。
+- 指标口径纠正（新）：本臂 D_group 稳态 0.53，all_right 0.65~0.66 / all_wrong 0.008~0.039，退化几乎全是"全对"，D_group 随 q 单调。旧臂 0.60→0.27 是精度崩坏的副产物，不能当"蒸馏退化"指标用。
+- 教师侧（新）：`sw_tcount=1.0000` 全程恒定 → 只有 1 个准入教师；`sw_wdir=0` 恒定。多教师/方向两维名义存在、实际为零，教师轨迹类设计现在测不出差别。
+- 异常：无崩溃、无队列超时、日志未折断（续行已按时间戳前缀拼接）。BN 重估因每期 commit 而每期触发（196 batch 无增强），val 全程 0.865~0.887，没有再现 abl_bn3 的"越重估越低"。
+- 已改代码（未真跑）：`runtime.py::extra_loss` 归零快路径 —— gate/schedule 为 0 时不再跑 G×B=8×128 学生前向、教师前向与特征双前向，只吐 `dec_skip` / `feat_skip_gate` 标量。预期 joint 期 45s→20s 内；`diagnostics.probe_gated.enabled` 可退回旧行为。AST OK、lone LF 0、import 通过。
+- 判断：这条臂是可用的基线，让它跑完；下一步看 0.2991 终点落在哪，再决定动 warmup 起点还是位宽，而不是继续调 reward 形态。
+## 12:10 主臂跑完 0.8976（best 0.899 @ep107）；臂内压缩+量化零精度代价；快路径实测省 18s/期；12 期快压缩 ≈ 100 期慢压缩
+
+- 收尾：`full_cifar_150ep_joint_lr002` 于 **11:47:49 [DONE]**，121/121，best_acc **0.899**（ep107）、final **0.8976**、bit 6.95、耗时 90.3min。三条历史目录仍全死，本机 12:00 后无 python 进程、GPU 832MiB/2%。
+- 新口径不一致（待查）：同一期 EPOCH 行写 `spars 0.2946`，DONE 行写 `spars=0.2991`。两处取量不同源（疑似 mask 目标比 vs 实测比），差 0.45pt 稀疏；报数请用 EPOCH 行。
+- 臂内统计（新）：ep42-100 段 `corr(val,spars)=+0.61`、`corr(val,bit)=-0.11`；bit 分档 val 均值 6.5 档 0.8788 / 7.0 档 0.8854 / 7.5 档 0.8800 / 8+ 档 0.8763，**基本齐平**。→ spars 0.0045→0.2946（65 倍）与 bit 8.41→6.95 在臂内没有产生可测的精度代价，118 期 val 曲线由 lr schedule 主导，不是压缩/量化主导。
+- cooldown 红利：0.8888→0.8976（**+0.88pt**，20 期、spars/bit 全冻结）。跨 15 条历史臂统计 cooldown 段 −1.80~+2.05、多数 +0.3~+1.5；**已收敛臂没有红利**（abl_sp03_fp190_lr005_nodistill_160ep −0.03）→ 红利来自"把 joint 末的扰动收回来"，不是免费加期。
+- 快路径实测（新，纯计时不改训练）：fwd+bwd B128 13.1ms / G×B=1024 89.9ms / fwd-only 1024 26.5ms / fwd-only 128 3.9ms → decision(every4, 97 次/期) 11.3s + feature(every1, 390 次/期) 6.7s ≈ **18s/期**，joint 45s→27s（40%）。上轮"45→12~20s"偏乐观，按 27s 记。
+- 12 期快压缩代理臂（本机 11:48~12:00 另一段脚本所跑，非本任务所起）：`lrsweep_a03_guard_none`（lr0.03）warmup 0.8854 → joint 10 期 0.8710→0.8805 → cooldown 2 期 **0.8910**，bit 8.36→8.23；`lrsweep_a07_guard_scale`（lr0.07）**0.8835** 且 bit 从 8.77 漂到 9.50。两支都在 10 期把 spars 推到 0.2946。
+- 判断：100 期慢 ramp 到 joint 末 0.8840，12 期快压缩到 0.8805（−0.35pt），加 2 期 cooldown 已 0.8910 —— **快压缩不是更差，只是更省**。下一步用 12 期代理做超参搜索，不再用 90min 长臂试错。
+## 12:20 快路径的对照开关原本不可达（schema 无该键，strict 解析直接报错），已补并静态验证
+
+- 发现：`runtime.py` 里新加的 `diagnostics.probe_gated.enabled` 在 `distillation/config.py::DISTILL_DEFAULTS["diagnostics"]` 里**没有键**，`resolve(strict=True)` 会走 `_check_keys` 直接抛 `DistillConfigError` → 这个"打开后退回旧行为"的开关是死代码，A/B 对照根本设不进去。
+- 已修：`config.py` 的 diagnostics 段补 `probe_gated: {enabled: False}`（默认快路径），CRLF 742→749、lone LF=0、AST OK。
+- 已验（4 条，不需 GPU）：strict 解析接受该键且取到 True；默认解析为 False；把键拼错成 `probe_gate` 仍被拒（校验没被放宽）；`DistillRuntime._probe_gated_enabled` 对两种 cfg 分别返回 True/False。
+- 回归：`cfg_lint.py` 对 `full_cifar_150ep_joint_lr002.yaml` 与 `base_vgg7_cifar_fp32_200ep.yaml` 均 `[LINT-EXIT] 0`，既有配置未受 schema 变更影响。
+- 判断：快路径现在是"默认开、可切回"，剩下唯一未验的仍是真实臂里的秒数与 `dec_skip` 出现；不需要为它单独跑长臂。
+
+## 12:00 baseline 收尾 + q_m 守卫 A/B
+
+- baseline 121 期：final **0.8976**（best 0.8988），spars 0.2946，起点 0.8851 → 只掉 0.9pt；cooldown 段回抬 +1.9pt，gate/decay 生效。
+- A03(none) vs A07(scale)：A03 min q_m 0.230→0.028、饱和 4.7%、终值 0.8910；A07 q_m 稳在 0.17~0.24、饱和 0.8%、终值 0.8835，但 ep4 时 +2.9pt。
+- 结论：q_m 无边界是真 bug（语义/读数层面），但对 0.3 精度不致命（等价"免费权重稀疏"）；因此论文口径必须去掉"8bit"说法，改为"DQE 自适应位宽 + 无边界"，并附饱和率。
+- 待办：把 guard 默认改成 positive（只防负值），scale 留作严格档；P1 入口 lr 扫描还没跑（GPU 空出来了，可随时起）。
+
+### 11-25 13:10 P1 七臂判读 + P2 分叉开跑
+
+- P1 结论（13 期短代理，起点 0.8851）：lr 0.1→ep8 NaN；0.05→final 0.7293 且饱和 45%；0.02(A03)→0.8910 但中段 0.8395、q_m 塌到 0.028；0.01→best 0.8926@ep1/final 0.8718；0.005→0.8890@ep1/0.8803。**A06(lr0.02+min_bit_wt 8) 全程无崩、best=final=0.8909、位宽 10.73、q_m 0.206~0.25** → 中段暴跌主因是位宽掉到 4bit 档，不是 lr 单独过大；lr 与位宽下限必须联合调。
+- 代码：新增 `lr_override_on_resume`（train.py 续训后重建余弦，起点=覆盖值）；冒烟通过（ep31 → lr 0.0173、剩余 90 期）。9 条分叉配置 `configs/fork_f{31,46,61}_{cur,half,quarter}.yaml` 全部生成并 lint PASS。
+- 在跑：`run_fork_chain.ps1`（PID 27012，13:07:58 起），9 臂串行，每臂从 fork 点续 6 期后自动停 + q_probe，日志 `D:\geta\logs\fork_chain.log`。
+## 13:12 P2 分叉链在跑（并发会话所起）；本轮只补 NaN 崩栈护栏 + 位宽索引化
+
+- 现状：13:07:58 起 `run_fork_chain.ps1` 在跑 P2 九臂，实际 python PID **17844**（文档 13:10 节记的 27012 是调度壳），`fork_f31_cur` 13:11:45 已到 **ep36/37**、45s/期，GPU 4.6GB/77%。本任务本轮**没有起任何新臂**。
+- P1 七臂判读已由并发会话写进 `### 11-25 13:10`，不重复。只补两点它没写：
+  ① **探针口径**：13 期代理的 `warmup_epochs=1` 与 joint 共用被扫的 `lr`，所以 ep1 的 `best 0.8926@ep1`(lr0.01)、`0.8890@ep1`(lr0.005) 是 warmup 期自身的 lr 效应——lr0.05 的 ep1 就从 0.8851 掉到 **0.8471（−3.8pt）**。ep1 不能当"该 lr 好"的证据，只能当"该 lr 在 warmup 里伤不伤"。
+  ② **净效果(p13−p1)**：0.005 −0.87 / 0.01 −2.08 / 0.02 +0.61 / 0.03 +0.56 / 0.05 −11.78 / 0.07 −0.10 → **13 期窗口内压缩本身净负或打平**，快代理只适合比 lr 的相对优劣，不能用来判断"压缩值不值"（后者仍要看百期臂）。
+- 修 bug（新）：`lrsweep_a01_lr010` 12:29:05 的崩栈是 `geta.py:1317 round(bit_width_wt)` 收到 **NaN** 位宽（`ValueError: cannot convert float NaN to integer`），根因是 lr0.1 把 q_m/d_quant 推成 NaN（q_m 无边界的最坏形态）。已改：`_bit_width_helper` 非有限→`None`；`get_bitwidth_dict` 回退上次有效位宽 + `logger.warning` 打一次 `[DACO][BIT]`；顺带修掉"缺参数的层沿用上一层残值"的跨层串味，并把每层 O(p_names) 子串扫描换成 `_param_cache` 索引。
+- 验证（纯 CPU，不占 GPU）：20 层与旧实现逐层位宽一致；q_m 打 NaN 不崩、回退 `min_bit_wt=4`，打 inf 回退到上次有效 **7**；耗时 0.147→0.072 ms/call（2.1×，但每步只调 2 次，对 45s/期可忽略，不按"明显性能优化"记功）。`cfg_lint fork_f31_cur.yaml` = `[LINT-EXIT] 0`，在跑链未受影响。
+- 判断/下一步：`qm_guard` 默认改 `positive` 是他们 12:00 节留的口径项，**本轮故意不做**——P2 九臂正在同目录串行，中途改默认会把 cur/half/quarter 的对照污染；等 P2 跑完再改并重跑一条 5 期验收。
+
+## 14:15 P2 九臂跑完：joint 期调度 lr 对 0.1~0.2 稀疏偏大；快路径首次真跑生效；spars 三数不同源首次定量
+
+- 队列：P2 `run_fork_chain.ps1` 13:07:58 起、13:39:27 `P2 forks all done`，九臂各续 6 期全部正常退出；当前无 python 进程，GPU 848MiB / 1%（空闲）。
+- val 轨迹（cur = 调度原值 1.73e-2 / 1.41e-2 / 1.03e-2，half、quarter 为其 1/2、1/4）：
+  - f31（ep31→37）：cur .8782/.8857/.8847/.8845/.8815/**.8720**；half .8899/.8909/.8879/**.8924**/.8867/.8880；quarter .8902/.8907/.8815/.8913/.8875/**.8917**
+  - f46（ep47→52）：cur .8797/.8797/.8766/.8729/.8740/.8721；half .8793/.8824/.8758/.8759/.8825/**.8844**；quarter .8797/.8827/.8773/.8748/.8748/.8794
+  - f61（ep62→67）：cur .8808/.8748/.8819/.8797/.8796/.8797；half .8868/.8844/.8762/.8786/.8795/**.8851**；quarter **.8883**/.8866/.8787/.8801/.8823/.8820
+  - 末值差（相对 cur）：f31 +1.60 / +1.97pt，f46 +1.23 / +0.73，f61 +0.54 / +0.23（quarter 峰值 +0.86）。**三个叉点 cur 一律最差**；lr 收益随 spars 上升递减，但 f61 起 quarter 反超 half ⇒ 稀疏越高越要压 lr。
+- 快路径首次真跑：`fork_f46_cur` 自 ep47、`fork_f61_*` 全程出现 `gate=0.0000 gate_spars=0.1607~0.2165 dec_skip=1.0000 feat_skip_gate=1.0000`，秒数从 f31 的 **45~48s/期** 掉到 **23~28s/期**（同机同 bs），val 无异常 ⇒ 归零跳过是数学等价，18s/期 的推算成立。f31 因 `gate_spars≈0.10 < 0.15` 仍走全量，天然充当 A 组。
+- spars 三数不同源（首次定量，同分母 448 均可整数分解）：`[RESUME] 剪枝账本 pruned=91` → 91/448 = **0.2031** = 当期 `gate_spars`；同期 EPOCH 行 `spars 0.1696` = 76/448 是**实测全零组**；`[SCHED] target_groups=134` = 0.299。f61_cur 六期实测全零 76→60→56→**33**→35→36，账本 91→92→…→97 单调 ⇒ **注册为已剪的组里最多 64 个（448 的 14.3%）在测量时刻不是零**。
+- 其他读数：f31 两档 `sw_tcount=2`（软准入收了第二个教师），f46/f61 回落到 1 ⇒ 教师池随压缩强度上升收缩为单教师；`feat_layer2/3` 从 0.039~0.106 / 0.34~0.94 塌到 **0.0130 / 0.0063** ⇒ 表征 tap 实质已关闭，近几期 val 差异只能归因 lr，不是蒸馏；`检测到压缩事件(w_skip 16->28→28->31)` 每期触发、蒸馏 20 步缓升。
+- 代码：`qm_guard` 默认 `none→positive` 落地（train.py:240 与 679 兜底两处），AST 通过、CRLF 2804 / lone LF 0，`cfg_lint fork_f61_cur.yaml` = 0。P2 已结束，此刻改动不会再污染任何在跑对照。
+- 判断：joint 段"调度 lr 偏大"已由三叉点 × 三档一致证实，且稀疏越高越敏感；这一段压住精度的是 lr，不是蒸馏强度。下一步：① 等用户点头后跑 half-lr 长臂（joint 后段 lr×0.5）；② 用 ckpt 级纯 CPU 检查把"注册剪枝组在测量时刻非零"坐实。
+
+## 15:15 日志其实都在 .err；账本 vs 实测首次全量对齐 → resume 丢逐组账本（已修）
+
+- 队列状态：P2 九臂 13:39:27 已全部结束，本机 **0 个 python 进程**、GPU 861MiB/1%，本轮未起任何臂。
+- 新发现 1（口径）：DACO 子系统的 INFO 全走 `logging` → **stdout/stderr 的 .err**，`.log` 里 0 条不是"日志没开"。主臂 `.err` 实测：`[DACO][PRUNE] period=` 与 `[DACO][RCAJS] period=` 各 100 条（每期 1 条）、`[DACO][MCSS]` 1200 条（12/期）、`[DACO][GAMMA] step=` 381 条（按 100 步合批，若不批会是 ~47000 条）、`[DACO][DECAY]` 0 条 ⇒ 开关默认档位（info/off）确实生效且不产生 per-step 拼接。
+- 新发现 2（首次全量对齐账本与实测）：`[DACO][PRUNE] cumulative_pruned/448` 与 EPOCH 行 `spars`（`group_sparsity` 实测全零）逐期对比——
+  - 主臂 100 期：隙 **恒 +0.0067（≈3 组）**，min 0.0044 / max 0.0090；末 账本 0.2991 vs 实测 0.2946 ⇒ 连续跑基本守住结构。
+  - fork 六臂：隙随 epoch **单调变大** —— f31 +0.0111→+0.0580、f46 +0.0201→+0.0871、f61 +0.0402→+0.1810，同时实测掉：f61_cur 0.1696→0.0804、f61_half 0.1696→**0.0424**、f46_half 0.1473→0.0915。
+- 根因（代码确认）：resume 只恢复全局 `opt_prune["pruned_group_idxes"]`，**逐组 `param_group["pruned_idxes"]` 是新空表**；每步的 `fix_pruned_groups_as_zeros(group)`（geta.py:2020）只看逐组表 ⇒ 续跑前已剪的通道再没有任何置零，Adam/wd 把它慢慢推回去。连续跑里每步都在压，所以只差 3 组。
+- 已修：`geta.py` 新增 `GETA.restore_pruned_idxes_from_global()`（全局索引→逐组、就地置零、重建 important_idxes 并清 scores，跳过 is_prunable/is_auxiliary 与非范围索引），`train.py` 恢复全局账本后调用并打 `[RESUME] 逐组剪枝账本重建: N 个通道`。geta.py CRLF 2300 / train.py 2815，lone LF 均 0，AST ok；单测 `[UNIT-OK]`（16/32/64 三组映射、越界 999 丢弃、不可剪组跳过、important 与 pruned 互斥）。
+- 判断：上一节"注册剪枝组里最多 64 个不是零"应改成"**只有 resume 臂会崩，连续跑只差 3 组**"——即 0.3 稀疏在长臂里是成立的，坏的是续跑。下一步：① 该修复必须真跑验证（续 6 期看隙是否压回 ~0.007）；② half-lr 长臂仍等用户点头。
+
+## 16:08 resume 修复真跑验收通过（隙 0.0066→0.0000）；ε-球实测退化为尾部截断
+
+- 进程：三组旧队列（abl_sp03_bauto_60ep / _lr01 / _layernorm）今日无进程、无新数据。当前唯一在跑的是**并发会话 16:02:48 起的 `verify_resume_ep61`**（从主臂 `resnet20_daco_ep61.pt` 续，`lr_override_on_resume=0.0103`，25s/期，PID 20452，GPU 3178MiB/43%）。本巡检未起臂。
+- **resume 修复真跑通过**：`[RESUME] 逐组剪枝账本重建: 91 个通道（全局账本 91 组，已就地置零）`。ep62~71 实测 `spars` = 0.2054 / 0.2076 / 0.2098 / 0.2121 / 0.2165 / 0.2187 / 0.2210 / 0.2232 / 0.2254 / 0.2299，与 `.err` 的 `[DACO][PRUNE] cumulative_pruned` 92/93/94/95/97/98/99/100/101/103（÷448）**逐期完全相等，隙 = 0.0000（连续 10 期）**；fix 前的同起点 `fork_f61_cur` 是 0.1696→0.0804（隙 +0.058）。验收标准达成。
+- BN：ep62~68 每期 commit 后都触发 196 batch 无增强重估（7 次），val 0.8752 / 0.8753 / 0.8772 / 0.8782 / 0.8795 / 0.8826 / 0.8843（极差 0.0090），**没有再出现 abl_bn3 早期 −0.18pt 那种塌陷**。
+- ε-球：每个蒸馏采样点 `w_clamped == w_viol`（33~55 个权重全被截），`eps` 自适应钉在 0.032，而 `w_dev_mean` 0.033~0.039、`w_dev_gt1=0` ⇒ 球半径≈自然偏差均值，只截 w_dev_max 0.05~0.30 的尾部，不构成约束。
+- 决策层：`gate=0.0000` 在 ep62~69 的 33 个采样点**恒为零**；`w_skip` 6→9（ep67 压缩事件后 `[DISTILL] 检测到压缩事件` 触发 20 步缓升）。
+- 判断：resume 崩盘这条线彻底闭环，fork/resume 方式做长臂不再有结构风险。下一步：等在跑臂过 ep70 以后看 spars 是否继续跟住账本、val 随 spars 上行是否掉分（这是 0.3 线接 half-lr 长臂的前置证据）。
+
+## 16:10 resume 修复第一次真跑失败(重建 0 个通道) → 补第二处 → 现在成立;lr_quant 三档起跑
+
+- **第一次验证失败**:16:02 起 `verify_resume_ep61`(从 ep61 续 6 期)打印 `逐组剪枝账本重建: 0 个通道`。根因:第 15:15 节加的 `restore_pruned_idxes_from_global` 依赖 `group["global_start_idx"] / group["global_idxes"]`,而这两个键是在 `get_global_importance_scores()`(base_hybrid_sparse_optimizer.py:275)里才赋值的,**resume 发生在第一次重要性计算之前**,取到空表 → 交集为空。
+- **修法**(geta.py):按与 `get_global_importance_scores` 完全一致的顺序(同样的 `is_prunable and not is_auxiliary` 过滤)自己累加偏移并回写这两个键,再做全局→逐组映射。原来的"取 ckpt 里已存在偏移"路径保留(首次计算后仍可用)。
+- **重跑成立**(`outputs/verify_resume_ep61`,16:05 起):`重建: 91 个通道`;spars **单调上升** 0.2054→0.2076→0.2098→…→0.2232→0.2299(基线 ep62~67 同点为 0.2054/0.2098/0.2121/…),账本−实测隙 **+0.0022**(对比 fork 臂 +0.04→+0.18)。⇒ resume 现在能守住结构,九臂那条"续跑会回胖"的坑堵上了。
+- **附带读数(重要)**:同一臂 `qm_guard=none`,6 期内 `linear` 的 q_m 从 **-0.730 → -1.090**,ep70 起跌到 **0.003**、`layer3.2.conv2` 饱和 **90.6%**;而 spars/位宽都正常。⇒ 结构修好只解决"剪枝",**量程该崩还是崩**,`qm_guard: positive` 默认必须开(已在 train.py 落地)。
+- **起跑**:`lqsweep_lq0001 / lq0003 / lq0010`(A06 基础上只改 `lr_quant` 0.001/0.003/0.01,各 13 期)16:09:51 串行起,链 PID 28340,日志 `D:\geta\logs\lq_chain.log`,预计 16:32 全出。
+
+## 17:00 三创新点落地与谱几何真 bug（本任务）
+
+**S1 半径臂崩了，原因是口径不是代码**
+- `lqsweep_spec_radius` 13 期收尾 best 0.8858 / final 0.1（ep4 起 `loss=nan`）。
+- 逐行看：ep4 step100 `w_dev_gt1=2 / w_dev_max=1.45`，step200 全 NaN。预算 `lim=eps*σmax(a)` 在 conv 的
+  r≈576 上等于允许 `‖Δ‖_F` 到 `√r` 倍，`eps_auto` 再把 eps 从 0.01 抬到 0.068（正反馈），一步跨进 NaN。
+- 修法：`lim = eps*‖a‖_F/√r`（同能量预算、能量集中到单一主方向）+ 非有限值护栏；单测同步改口径，5 条全 PASS。
+
+**谱形状回看（新增纯 CPU 脚本 `logs/spectral_shape.py`）**
+- 控制臂 `lq0001`：`shape_rho` 1.000→0.785、`eff_rank` 0.679→0.594、`top1_share` 0.143→0.186（ep10 起）。
+  ⇒ 压缩确实在改写谱形状、把能量挤向主方向。这是"谱几何"这条创新点第一次有**可复用、纯 CPU 的量化证据**。
+- 椭球臂 `spec_ellip`：final 0.8920（控制 0.8824，**+0.76pt**，best +0.74pt），但 shape_rho 0.743 更低。
+  ⇒ S2 的 `eps·σ_j` 是"允许主方向按比例扩张"，精度赢了但**不是守恒**。所以新增 `order` 档：
+  逐方向预算取常数 `eps‖a‖_F/√r`，主方向不许扩张 —— 这才对应"和奇异值结合、守住谱形"的说法。
+
+**三件事代码侧已落地（全部 opt-in）**
+1. `weight.spectral.mode = none|radius|ellipsoid|subspace|order`（新增 order）。
+2. `decision.group_mode = augment|teacher`：教师当"组"，`adv=1[p_t==y]-mean_t`，`w=relu(adv)`，全错 mask。
+   CPU 冒烟四条全 PASS（全一致→0 损失、一师对一师错→损失>0、全错→mask、stats 有限）。
+3. `feature.teacher_weight.mode = cka|uniform|dispute`：权重再乘 `exp(-相对分歧/τ)`。
+   顺带发现：`teacher_agreement>0` 的校验在 teacher 模式下不适用（reward 三路不参与），已改 validate。
+
+**口径提醒（重要）**
+- 0.3 主线所有臂的 `decision` 其实**全程空转**：`gate.max_sparsity=0.15`，spars 一过 0.15 就 `dec_skip=1`。
+  同理 `feat_skip_gate=1`。谈"logits 侧 GRPO/多教师"前必须先把 gate 打开，否则创新点在实验里没有生效。
+
+**排队**：spec 链 ellip 已完(0.892)、subsp 在跑(ep5 0.885)，tw 链等空档；新链 `arm2_chain`（radius2 → dec_tg → twd）
+与 `order_chain`（spec_order）已驻留，串行。
+
+## 17:07 五条 13 期臂（并发会话）：只有"崩不崩"可信，±1.7pt 排序全是噪声
+
+- 进程：`verify_resume_ep61` 跑到 **ep71（spars 0.2299，仍与账本 103/448 逐期相等）后进程消失、无 DONE**；随后并发会话在空卡上连跑五条 13 期臂（`spec_chain` 16:29:51~16:52:42、`tw_chain` 16:52:41~17:06:19），现 0 python、GPU 890MiB/2%。本巡检未起臂。
+- 五臂末值（都是同底 `lq0001` 重建：warmup 1 期 FP 0.898，joint 10 期 + cooldown 2 期）：
+
+| 臂 | 改动 | ep2/climax | final acc | w_bit | 备注 |
+|---|---|---|---|---|---|
+| spec_radius | `weight.spectral.mode=radius` | ep4 **loss=nan/acc 0.1000** | 0.1000 | 9.36 | 从 ep4 一路 NaN，13 次 `[Quant][NaN]` |
+| spec_subsp | `mode=subspace, rank_ratio=0.9` | ep9 **0.4085**(loss 1.8062) | 0.8308 | 10.77 | 中段崩后只回到 0.83 |
+| spec_ellip | `mode=ellipsoid, rank_ratio=0.99` | ep4 0.8662 | **0.8920** | 9.91 | 全程单调恢复，最好的一条 |
+| tw_cka | `hist.max_count=2 + feature.teacher_weight.mode=cka` | ep3 0.8417 | **0.8902** | 9.86 | 前 3 期下探后回升 |
+| tw_uniform | 同上 `mode=uniform` | ep4 **0.7912** | 0.8735 | 10.27 | 全程偏低 |
+
+- **零假设对（本轮最硬的一条）**：`_teacher_weights` 在 `n<=1` 时直接 `return [1.0]`（`runtime.py:1315-1316`），而两条 tw 臂的 `sw_tcount` 实测都 **1.0000**（教师池只有一个：ep2 0.8745 准入，ep10 0.7583 / ep20 0.7866 被拒，容差 0.02）⇒ **cka 与 uniform 在训练数学上完全相同**。它们却差 **1.67pt**（0.8902 vs 0.8735）、末值 `w_skip` 差 12 组（48 vs 60）⇒ 这两条等价配置之间的差异就是 run-to-run 噪声，**13 期代理臂的噪声下限 ≈ 1.7pt**。
+- ε-球形态（半径口径已在上一节 17:00 记过，不重复）：`subspace(rank 0.9)` 收尾 **0.8308**，比同底控制 0.8824 低 5.2pt —— ep9 在 spars 0.29 处表征子空间突变（val 0.4085 / aux loss 1.8062），之后只回到 0.83；`radius` 已崩到 0.1000。
+- 判断：这批五臂只有"崩/不崩"能当结论。**上一节 17:00 那条"ellip 0.8920 对控制 0.8824 = +0.76pt，精度赢了"要收回**：0.76pt 落在 ≥1.7pt 噪声带内，只能记"ellip 不崩、可继续用"；同理 P1 lr 的 −0.87~+0.61pt、P2 fork 末值 +0.54~+1.97pt 一律降级（"三个叉点 cur 一律最差"的 3/3 一致性除外）。下一步：① 代理臂改 `deterministic=true` 或每档 ≥3 次重复取中位；② 多教师必须换教师池（`warmup_sgd200` ep160/180/190，0.92~0.9304 全高于学生）；③ 22:00 前新起的 `lqsweep_dec_tg` 若仍用 ep2/10/20 做教师源，"教师当组"会退化成单组、优势恒 0，需与②绑定再判。
+
+## 18:07 十臂同底面板：单臂噪声是 0.25~0.5pt（不是 1.7pt），"加旋钮"一族 6/6 抬高约 1pt
+
+- 进程/队列：0 python、GPU 923MiB/2%。并发会话 17:20~17:47 串行跑完 `twd`、`spec_order`、`dec_tg_aw`、`loose_none` 四条 13 期臂，全部正常 DONE（26~32s/期，5.7~7.0min/条）。三组 60ep 长队本轮没有任何动作：`abl_sp03_bauto_60ep` 56 个 ckpt、文件停在 11-18；`_lr01` 0 个 ckpt；`_layernorm` 14 个 ckpt、停在 11-22。
+- 十臂全部重建自同一底 `lq0001`（warmup 1 期 FP 0.8854 + joint 10 + cooldown 2），同一 13 期日程，只有旋钮不同：
+
+| 臂 | 旋钮 | final | 相对控制 | bit | s/期 |
+|---|---|---|---|---|---|
+| spec_ellip | spectral=ellipsoid | 0.8920 | +0.96 | 9.91 | 32 |
+| twd | teacher_weight=dispute | 0.8912 | +0.88 | 10.77 | 31 |
+| tw_cka | teacher_weight=cka | 0.8902 | +0.78 | 9.86 | 30 |
+| spec_radius2 | spectral=radius(新口径) | 0.8878 | +0.54 | 10.27 | 34 |
+| loose_none | qm 松 + qm_guard=none | 0.8878 | +0.54 | 10.05 | 30 |
+| spec_order | spectral=order | 0.8859 | +0.35 | 10.86 | 32 |
+| **lq0001（控制）** | 无 | **0.8824** | — | 9.05 | 29 |
+| dec_tg | decision.group_mode=teacher | 0.8773 | −0.51 | 10.86 | 27 |
+| dec_tg_aw | teacher + 无增强组 | 0.8720 | −1.04 | 10.45 | 26 |
+| spec_subsp | spectral=subspace(0.9) | 0.8308 | −5.16 | 10.77 | 32 |
+
+- **本轮最硬的新结论：17:07 那条"噪声下限 ≥1.7pt"是错的。** 拿同一底、同一日程、只有旋钮不同的臂当重复实验：`spin` 族（前 6 条）mean 0.8892、**sd 0.23pt**、极差 0.61pt；`bare` 族（控制 + 两条 decision=teacher）mean 0.8772、**sd 0.52pt**、极差 1.04pt。⇒ 单条 13 期臂的真实离散度是 **0.23~0.52pt**，1.67pt 的 cka/uniform 差是尾部事件（约 7σ），不是"噪声下限"。由此：`ellip 0.8920` 对控制 0.8824 的 +0.96pt 是 3σ 级，**17:07 把它一并降级是重复了错**；但 ellip / twd / cka 三者互差 0.18~0.18pt 仍不可分。
+- **家族级对比（6/6 一致性）**：六条带旋钮臂的末值**全部**高于控制臂，平均 **+0.68pt**（对裸族均值 **+1.20pt**），符号检验 p≈0.016。同时旋钮把离散度从 0.52pt 收到 0.23pt。⇒ 这批旋钮（谱投影 / q_m 松 / 教师加权）单独都量化不出来，但"加上它们"这件事有 ~1pt 的稳定收益，且更稳。dec_tg、dec_tg_aw 落在裸族里（−0.51/−1.04 vs 控制，但同族极差就有 1.04pt）⇒ 教师当组没带来任何东西，符合"n=1 ⇒ adv≡0"的解析结论。
+- **新发现的量化通道：cooldown 末段 q_m 收缩过度。** `twd` 的饱和率（`|w| >= q_m` 的权重占比，`logs/q_probe.py` 直接读 ckpt）在 layer2.2.conv2 上 ep10 0.6% → ep11 1.8% → ep12 5.5% → **ep13 16.4%**，同时 `min_qm` 从 0.236 掉到 **0.063**（即 q_m 收缩到起点的 27%）。`loose_none`（qm_guard=none）更狠：ep9~11 在 layer2.1.conv2 出现 **35.8 / 38.3 / 26.0%**。⇒ 这不是 99.9 分位截断（那样饱和 ≈0.1%），而是 q_m 被退火/预算拖着走，末期把单层 1/6 的权重钉在 ±q_m 上；`qm_guard=positive` 只能兜住负值一侧，兜不住"收缩过头"。这是一条此前没量过的精度损失通道。
+- **修的 bug（两条读日志的脚本在骗人 + 一条日志规范）**：① `q_probe.py` 把 `resnet20_daco_final.pt` 当成 `ep0`（`epnum()` 只有"有 epN 才给数字，否则 latest→9999，其余→0"），于是 final 那行显示成 "ep0" 并与 ep13 完全同值 —— 我上一轮就是被这行误导的；现已改成 `final` / `latest` 显式标签（重跑 `twd` 目录已确认不再出现 ep0）。② `arm_report.py` 对日志里根本不存在的键（`tg_contested/tg_keep/...` 这 7 个）静默输出 `nan`，让"决策层体检"看起来是"数值缺失"而不是"这些量从未被打印"；现改为 `[n/a] 日志里没有这些键: ...` 并打印可用键清单。③ **MCSS 仍每臂 120 行**（`_log_on("mcss")` 在 info 档为真），已改成**明细只在 debug 档、info 档每 step 汇总一条**（`adj_mean/adj_min/adj_max/groups`），零成本短路不变；AST ok、CRLF 干净（448 行全 CRLF、lone LF 0）。
+- 判断：本机 13 期 proxy 的可判别门槛从"1.7pt"降到"**0.5pt 单条 / 1pt 家族**"。下一步：① 六条旋钮臂里只留 `spec_ellip` + `twd` 两条进 60 期长臂（其余作为已排除项收档）；② 加一档 `q_m` 分位截断（99.9%）对照，专门打"16.4% 饱和"这条通道；③ 教师池换 `warmup_sgd200` ep160/180/190 后再测 teacher 组与加权，否则 n=1 恒空转；④ MCSS 新汇总行的真跑行数待下一条臂确认。
+## 19:05 seed 重放直接量出单臂 σ=0.48pt（单旋钮全部退回不可分）；教师池退化根因是 pick=earliest；MCSS 改造真跑验收
+
+- 队列：三组 60 期长队本轮**未动**（`abl_sp03_bauto_60ep` 56 个 ckpt / 最新 11-18 17:39；`abl_sp03_bauto60_lr01` 0 个；`abl_sp03_bauto60_layernorm` 14 个 / 最新 11-22 18:17）。巡检时无 python 进程，GPU 923MiB/1%。
+- 并发会话 18:17~18:51 起了六条臂，实际只跑完四条：arm4 的四条 13 期臂全 DONE（`spec_ellip_eq` 0.8787、`dec_tg_s2` 0.8785、`tw_cka_s2` 0.8846、`tw_uniform_s2` 0.8788，29~31s/期，6.5min/条）；arm5 的 `dec_base` 跑到 ep5（val 0.8611）后 **18:48:37 进程消失**，无 DONE、`.err` 无 traceback、arm5 链日志停在 "start"；arm6 四臂 `dec4_base/dec4_tg/tw4_cka/tw4_uniform` 各 ~25s 被脚本按 `T_hist n=1` 自杀（等于没跑）。
+- **seed 重放把尺子从推断改成实测**：`tw_cka` vs `tw_cka_s2` **只差 seed（1→2）**，0.8902→0.8846（0.56pt）；`tw_uniform` vs `_s2` 0.8735→0.8788（0.53pt）。两对平均 0.545pt ⇒ **单臂 σ≈0.48pt、两臂比较的 SE≈0.68pt**。18:07 记的 "sd 0.23pt" 是六个**不同**旋钮之间的相似度，不是单臂噪声；拿它算出来的显著度全部作废。
+- 重算后的结论：单旋钮最好只有 1.4σ（ellip +0.96=1.41σ、twd +0.88=1.29σ、cka +0.78=1.14σ、dec_tg_aw −1.04=−1.52σ）⇒ **所有单旋钮排序一律不可分**，18:07 恢复的"ellip 有效 3σ"再次撤回。唯一站得住的是家族级：spin 6 条 mean 0.8891 vs bare 3 条 0.8772，差 **1.19pt / SE 0.34 / 3.5σ**，6/6 同号。
+- **cka ≡ uniform 升级为配对实测**：同一"数学上零差异"的配置，seed1 差 1.67pt、seed2 差 0.58pt。17:07 那个 1.67pt 是尾部事件这条定了；但反过来也说明"一次配对不足以证等价"，要定 cka/uniform 得各补 2 个 seed。
+- **ellip 的 +0.96 拆到"半径"上，拆不到"几何"上**：`spec_ellip_eq`（`eps_cap` 0.30→0.012）0.8787，比 ellip 低 1.33pt（1.9σ，仍不可分）。ε 轨迹实测：ellip 从 0.01 抬到 **0.063** 再退到 0.01；eq 从 prog 0.1 起就被钉在 **0.012**。⇒ 能说的只是"更大的方向半径"，且这条还有 confound —— eq 臂 bit 10.41 vs ellip 9.91，收紧 ε 顺带改了量化预算。
+- **`w_dev_p90` 不能跨模式比**：spec 模式下 `dev = ‖w−a‖₂/‖a‖₂`（`runtime.py:2015`）是 **Frobenius 相对量**，而 spec 投影约束的是**分方向**偏离 ⇒ ellip 臂 dev_p90 0.37 而 eps 只有 0.063、eq 臂 0.62 而 eps 0.012，同一行里两个数根本不通约。日志该组量上要标"仅同模式内可比"。
+- **教师池退化的根因是取样口径，不是精度门控**：`dec4_base` 教师日志 ep10 0.7583 / ep20 0.7866 / ep30 0.7551 —— 正是 `warmup_sgd200`（ep10..ep200）按 `pick: earliest` + `max_count: 3` 取的**最前三张**；同目录 ep160/180/190 是 0.92~0.9304。我另外用 `tools/check_ckpt_forward.py … quantize=0` 在 GPU 上直接验了 `full_cifar_150ep_w30j100c20` 的 ep19/22/25：**FP 也是 0.7628/0.8029/0.8055**（ckpt 自带 history tail [0.7567, 0.7789, 0.7628] 完全一致），config 注释里写的 "val 0.8800/0.8844/0.8821" 是错的。⇒ 四教师臂全灭是"池子里选的三个快照本来就是最弱的"，跟准入门槛无关。
+- **修的 bug：`pick: "end"` 的补位方向反了**。`_select` 锚点取尾端后，补位循环仍从 `cands[0]` 起 ⇒ `pick=end` + `max_count=3` 会给出 `[ep200, ep10, ep20]`（最强 + 两个最弱）。已改成补位方向跟锚点一致；单测 `pick=end k=3 → [200,190,180]`、`pick=earliest k=3 → [10,20,30]`（默认行为不变）。AST ok、680 行全 CRLF、lone LF 0。
+- **MCSS 改造真跑验收通过**：`dec_base` 的 `.err` 里 `[DACO][MCSS]` 只 **5 行 / 5 个剪枝期**（此前 120 行/臂），info 档汇总 `smooth/W/groups/adj_mean/min/max` 正常。18:07 那条"行数待确认"可以销项。
+- **`dec_tg_s2`（强度减半：every_steps 4→8、temp 2→3）= 0.8785**，与 `dec_tg` 0.8773 差 0.12pt ⇒ 剂量不是原因；两条都在控制 ±1σ 内，教师当组仍是**中性**。
+- 判断：13 期 proxy 的可判别门槛只能按**实测 σ=0.48pt** 记 —— 单条臂比不出任何旋钮，家族级 +1.19pt 是当前唯一可靠的量。下一步：① 教师池改 `pick: end` 或直接 `extra_source_epochs: [160,180,190]` 后再跑一次 `dec4_base`（这一步不先修，多教师永远是空的）；② `tw_cka`/`tw_uniform` 各补 2 个 seed，才能回答"等价 vs 真有 1pt 差"；③ 旋钮改"打包对比"（一套全开 vs 全关），单旋钮不再单独开臂。
