@@ -1,0 +1,152 @@
+V129 无损边界/剪枝: 0.2969(0.9060) -> 0.55, 8bit
+# F10 MGD-PULSE: 与 HP-F-MGD-B8 唯一差异 = 剪枝事件后 100 步内把 target_ratio 抬到 1.5 倍
+# (10% -> 15%), 线性回落。依据: cooldown 那种失配是事件驱动的(支撑集刚变), 而"按 spars
+# 线性升"是渐变假设, 两者可以分开验。
+# 关键实现约束: 倍数必须乘在 target_ratio 上。任何乘在特征 loss 上的统一倍数, 都会被
+# runtime 的全局重标定(raw -> target_ratio*CE)同比例抵消, 等于没改。
+model: resnet20
+modes: daco
+quant_mode: weight_only
+
+epochs: 50
+cooldown_epochs: 10
+warmup_epochs: 0
+seed: 1
+init_from: outputs/full_sgd_sp03/checkpoints/resnet20_daco_final.pt
+deterministic: false
+lr: 0.1
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+
+dataset:
+  data_dir: datasets/cifar10
+  batch_size: 128
+  num_workers: 4
+  eval_batch_size: 256
+  normalization:
+    mean: [0.4914, 0.4822, 0.4465]
+    std: [0.2023, 0.1994, 0.2010]
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0005
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+prototypes:
+  max_samples: 2000
+
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+out: outputs/cifar_v129_s1_sp55_b8
+ckpt_every: 1
+# 本批统一: cooldown 每期 BN 重估(参照臂 = abl_sp04_teachercka_mgd_bit8_bnrec)。
+bn_recalib_cooldown: true
+
+prune_shape: cosine
+prune_floor: 0.0
+prune_budget: rcajs
+
+logging:
+  level: info
+
+compression:
+  target_group_sparsity: 0.55
+  fixed_bit_wt: 8
+  bit_reduction: 0
+  min_bit_wt: 8
+  max_bit_wt: 8
+  min_bit_act: 2
+  max_bit_act: 16
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+
+distill:
+  enabled: true
+
+  teacher:
+    source: trajectory
+    hist:
+      enabled: true
+      dynamic: true
+      dense_epoch: 50
+      nearest_window: 3
+      random_window: 20
+      random_seed: 1
+      source_dir: outputs/full_sgd_sp03
+      source_mode: daco
+      max_count: 3
+      require_warmup_mid: false
+      coordinate: compression
+      admit_acc_delta: 0.02
+    cf:
+      enabled: false
+      implement: shadow
+
+  decision:
+    enabled: false
+    ref_kl:
+      enabled: false
+
+  feature:
+    enabled: true
+    mode: mgd
+    taps: [layer2, layer3]
+    budget: sensitivity
+    alpha: 1.0
+    target_ratio: 0.10
+    mgd:
+      mask_ratio: 0.5
+      lr: 0.001
+      loss: mse
+      persist: epoch
+    schedule:
+      enabled: false
+      # 唯一差异: 事件驱动脉冲
+      pulse:
+        enabled: true
+        peak: 1.5          # 10% -> 15%
+        steps: 100         # 期内 100 步线性回落
+    teacher_weight:
+      enabled: true
+      mode: cka
+      temperature: 0.1
+      floor: 0.05
+      ema: 0.9
+      every_steps: 100
+      log_every_epochs: 1
+
+  weight:
+    enabled: false
+
+  ramp:
+    enabled: false
+
+  diagnostics:
+    effective_rank:
+      enabled: true
+      p_star: 0.9
+      every_steps: 50
+    probe:
+      enabled: true
+      every_epochs: 1
+      batches: 1
+      layers: [layer1, layer2, layer3]
+    jsonl:
+      enabled: true
+      every_steps: 5

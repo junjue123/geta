@@ -1,0 +1,78 @@
+# 简单剪枝臂(用户 11-27 当场要求): 只剪枝, 不量化不蒸馏, 从自训 ep30 起步。
+# 目的: 看 "干净 FP32 权重 -> 只结构剪枝" 单独掉多少, 与 quant_only(0.6520) 形成二分。
+# 三点扫描 sp10/sp20/sp30, 单臂 3 期 x 800 步 GPU 约 4 分钟。
+model:
+  name: resnet18_imagenet
+  norm: imagenet
+device: cuda
+
+modes: daco
+quant_mode: none           # 真 FP32: 只剪结构, 量化参数一个不建(train.py 已支持 none)
+
+epochs: 3
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 1
+deterministic: false
+lr: 0.001
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+
+dataset:
+  name: imagenet
+  data_dir: D:/imagenet/imagenet_data
+  batch_size: 64
+  train_subset: 51200     # 800 step/期
+  num_workers: 4
+  eval_batch_size: 64
+  eval_subset: 5000
+  bn_subset: 10000        # ~39 batch, 修掉 "8 batch 假重估"
+  augmentation:
+    random_crop_padding: 0
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0005
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+prototypes:
+  max_samples: 0
+
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+init_from: outputs/base_img1k_resnet18_fp32_30ep/checkpoints/resnet18_imagenet_baseline_ep30.pt
+out: outputs/smoke_r18_pruneonly_sp30
+ckpt_every: 1
+bn_recalib_cooldown: false
+
+prune_shape: cosine
+prune_floor: 0.0
+prune_budget: rcajs
+
+logging:
+  level: info
+
+compression:
+  target_group_sparsity: 0.30
+  bit_reduction: 0
+  min_bit_act: 2
+  max_bit_act: 16
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+
+distill:
+  enabled: false

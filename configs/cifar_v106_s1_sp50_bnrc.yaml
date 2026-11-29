@@ -1,0 +1,164 @@
+# V106 50% + commit 事件 BN 重估(去掉 --no-bn-recalib)
+# 30% 上这条判负(pit 0.60 尚可自愈); 50% 的 pit 0.17/0.35 属另一量级, 复测
+# V96  50% 组稀疏基准 (gs2/no-BN/margin-mid/eps0.01, det seed1)
+# 用户口径: 30% 上各臂挤在 0.84~0.866 差不出东西 -> 换 50% 拉开差距
+# 预算: prune_shape linear + --prune-end-ratio 0.50 -> spars 0.167/0.334/0.499
+# V80  det+margin@gs4 s1 但 **关 BN 重估** (--no-bn-recalib)
+# 对照 V73(0.8577): 每期 step0/step388 各重估一次 ×6 期 = 12 次 × 3.0s ≈ 36s(=11% 时间)
+# 问题: 这份开销换到了什么? 若 acc 不降 => 直接砍掉这条重估路径
+# V73_DET_GS4_S1 - 派生自 V39: det + margin@gs4 seed1 — 确定性基线
+# 问题: 权重层谱投影在 ε0.01 下几乎不触壳(V38 w_dev_mean=0.48ε), 那么把它整套关掉是否无损?
+# 若无损 => 权重层正式口径 = 关闭(只留诊断开关), 不再作为配方项.
+# V38 = V27(0.8640, 未剪层 ellipsoid eps0.01, KL 因子关) + kl_temp=0.5 / kl_gamma=1.0
+# 单因子: 把逐样本 KL 降维进 sample_w 的样本筛选, 对照 V27 量净效应。
+# 与 V5b 的唯一差别 = distill 打开。教师取压缩前 FP32 起点(outputs/warmup_fp, mode=baseline, ep100)，
+# 作为静态 T_hist（跨目录 source_dir）。
+# reward 用连续 margin 形态（correctness_mode=margin + advantage.mode=signed），
+# 用来验证"二值 reward 优势塌成常数"在 CIFAR 30% 剪枝下是否同样发生、margin 能否救回。
+model:
+  name: resnet20
+  norm: cifar
+device: cuda
+
+modes: daco
+quant_mode: none
+
+epochs: 6
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 1
+deterministic: true
+lr: 0.01
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+
+dataset:
+  name: cifar10
+  data_dir: datasets/cifar10
+  batch_size: 128
+  train_subset: 0
+  num_workers: 4
+  eval_batch_size: 256
+  eval_subset: 0
+  bn_subset: 10000
+  normalization:
+    mean: [0.4914, 0.4822, 0.4465]
+    std: [0.2023, 0.1994, 0.2010]
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0001
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+prototypes:
+  max_samples: 0
+
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+init_from: outputs/warmup_fp/checkpoints/resnet20_baseline_ep100.pt
+out: outputs/cifar_v106_s1_sp50_bnrc
+ckpt_every: 1
+bn_recalib_cooldown: false
+
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: fixed
+
+logging:
+  level: info
+
+compression:
+  target_group_sparsity: 0.50
+  bit_reduction: 0
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+
+distill:
+  enabled: true
+
+  teacher:
+    source: trajectory
+    hist:
+      enabled: true
+      max_count: 1
+      require_warmup_mid: false
+      coordinate: compression
+      admit_acc_delta: 0.065
+      dynamic: false
+      source_dir: outputs/warmup_fp
+      source_mode: baseline
+      extra_source_dir: outputs/cifar_v20_pos_feat05_bnimm_bs256
+      extra_source_mode: daco
+      extra_source_epochs: [6]
+      bn_recalib: true
+    cf:
+      enabled: true
+      implement: shadow
+
+  decision:
+    enabled: true
+    group_size: 2
+    augment_modes: [identity, crop, flip, color, cutout, rotate]
+    severity: mid
+    reward:
+      correctness: true
+      correctness_mode: margin
+      margin_temp: 1.0
+      teacher_agreement: 1.0
+      clean_consistency: 0.5
+    advantage:
+      normalize_std: false
+      mode: positive
+    ref_kl:
+      enabled: true
+      mode: sample_w
+      beta: 0.0
+      max_teachers: 2
+      weight_temp: 1.0
+      weight_dir: gap
+      kl_temp: 0.5
+      kl_gamma: 1.0
+
+  feature:
+    enabled: true
+    taps: [layer2, layer3]
+    divergence: forward
+    budget: uniform
+    alpha: 0.5
+
+  weight:
+    enabled: true
+    epsilon0: 0.01
+    kappa: 1.0
+    schedule: tighten
+    anchor: pre_compression
+    eps_floor: 0.0
+    mode: hard
+    spectral:
+      mode: none
+      rank_ratio: 0.99
+      min_dim: 8
+
+  ramp:
+    enabled: true
+    steps: 20
+
+  diagnostics:
+    effective_rank:
+      enabled: false

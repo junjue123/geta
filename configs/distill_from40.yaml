@@ -87,11 +87,9 @@ distill:
       source_dir: outputs/warmup_40          # 跨目录取教师
       source_mode: baseline                   # 那边的 ckpt 前缀是 resnet20_baseline_ep*
       admit_acc_delta: 0.02
-      weight: ib
     cf:
       enabled: true
       implement: shadow
-      views: 2
 
   decision:
     enabled: true
@@ -108,12 +106,10 @@ distill:
     ref_kl:
       enabled: true
       beta: 0.03
-      views: clean
 
   feature:
     enabled: true
     taps: [layer2, layer3]
-    pick: fixed
     divergence: forward
     budget: sensitivity
     alpha: 1.0

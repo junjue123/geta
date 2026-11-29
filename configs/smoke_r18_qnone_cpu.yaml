@@ -1,0 +1,82 @@
+# 验证 quant_mode=none 分支(CPU 单点, 80 步): 只验 4 件事
+#   1) 不转量化模型, 参数量里没有任何 d_quant_wt
+#   2) joint 段剪枝仍生效 (spars > 0)
+#   3) EPOCH/DONE 行 w_bit = 0, 不出现 8/16
+#   4) eval 正常出数(非 nan/非 0.00)
+model:
+  name: resnet18_imagenet
+  norm: imagenet
+device: cpu
+
+modes: daco
+quant_mode: none
+
+epochs: 1
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 1
+deterministic: false
+lr: 0.001
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+
+dataset:
+  name: imagenet
+  data_dir: D:/imagenet/imagenet_data
+  batch_size: 8
+  train_subset: 640
+  num_workers: 0
+  eval_batch_size: 32
+  eval_subset: 500
+  bn_subset: 1000
+  augmentation:
+    random_crop_padding: 0
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0005
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+prototypes:
+  max_samples: 0
+
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+init_from: outputs/r18_official/r18_official_fp32.pt
+out: outputs/smoke_r18_qnone_cpu
+ckpt_every: 1
+bn_recalib_cooldown: false
+
+prune_shape: cosine
+prune_floor: 0.0
+prune_budget: rcajs
+
+logging:
+  level: info
+
+compression:
+  target_group_sparsity: 0.30
+  bit_reduction: 0
+  min_bit_wt: 2
+  max_bit_wt: 16
+  min_bit_act: 2
+  max_bit_act: 16
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+
+distill:
+  enabled: false

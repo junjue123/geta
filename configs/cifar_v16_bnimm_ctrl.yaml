@@ -1,0 +1,78 @@
+# CIFAR-10 / ResNet-20 验证臂 V5B：linear/6 期，但预算只投放到前 3 期，其余期剪 0
+# 配合 --prune-end-ratio 使用，验证"末段剪枝无恢复期"造成的 5~7pt 是否可回收。
+model:
+  name: resnet20
+  norm: cifar
+device: cuda
+
+modes: daco
+quant_mode: none
+
+epochs: 6
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 1
+deterministic: false
+lr: 0.01
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+
+dataset:
+  name: cifar10
+  data_dir: datasets/cifar10
+  batch_size: 128
+  train_subset: 0
+  num_workers: 4
+  eval_batch_size: 256
+  eval_subset: 0
+  bn_subset: 10000
+  normalization:
+    mean: [0.4914, 0.4822, 0.4465]
+    std: [0.2023, 0.1994, 0.2010]
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0001
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+prototypes:
+  max_samples: 0
+
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+init_from: outputs/warmup_fp/checkpoints/resnet20_baseline_ep100.pt
+out: outputs/cifar_v16_bnimm_ctrl
+ckpt_every: 1
+bn_recalib_cooldown: false
+
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: fixed
+
+logging:
+  level: info
+
+compression:
+  target_group_sparsity: 0.30
+  bit_reduction: 0
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+
+distill:
+  enabled: false

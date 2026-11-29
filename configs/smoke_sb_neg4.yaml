@@ -1,0 +1,147 @@
+model:
+  name: resnet20
+  norm: cifar
+device: cuda
+modes: daco
+quant_mode: weight_only
+epochs: 4
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 2
+deterministic: true
+lr: 0.05
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+dataset:
+  name: cifar10
+  data_dir: datasets/cifar10
+  batch_size: 128
+  train_subset: 0
+  num_workers: 4
+  eval_batch_size: 256
+  eval_subset: 0
+  bn_subset: 10000
+  normalization:
+    mean:
+    - 0.4914
+    - 0.4822
+    - 0.4465
+    std:
+    - 0.2023
+    - 0.1994
+    - 0.201
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0001
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+prototypes:
+  max_samples: 0
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+init_from: outputs/full_sgd_sp03/checkpoints/resnet20_daco_final.pt
+out: outputs/smoke_sb_neg4
+ckpt_every: 1
+bn_recalib_cooldown: false
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: rcajs
+prune_size_bias: -1.0
+logging:
+  level: debug
+compression:
+  fixed_bit_wt: 8
+  target_group_sparsity: 0.625
+  bit_reduction: 0
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+distill:
+  enabled: true
+  teacher:
+    source: trajectory
+    hist:
+      enabled: true
+      max_count: 1
+      require_warmup_mid: false
+      coordinate: compression
+      admit_acc_delta: 0.065
+      dynamic: false
+      source_dir: outputs/warmup_fp
+      source_mode: baseline
+      extra_source_dir: outputs/cifar_v20_pos_feat05_bnimm_bs256
+      extra_source_mode: daco
+      extra_source_epochs:
+      - 6
+      bn_recalib: true
+    cf:
+      enabled: true
+      implement: shadow
+  decision:
+    enabled: false
+    group_size: 2
+    augment_modes:
+    - identity
+    - crop
+    - flip
+    - color
+    - cutout
+    - rotate
+    severity: mid
+    reward:
+      correctness: true
+      correctness_mode: margin
+      margin_temp: 1.0
+      teacher_agreement: 1.0
+      clean_consistency: 0.5
+    advantage:
+      normalize_std: false
+      mode: positive
+    ref_kl:
+      enabled: true
+      mode: sample_w
+      beta: 0.0
+      max_teachers: 2
+      weight_temp: 1.0
+      weight_dir: gap
+      kl_temp: 0.5
+      kl_gamma: 1.0
+  feature:
+    enabled: false
+    taps:
+    - layer2
+    - layer3
+    divergence: forward
+    budget: uniform
+    alpha: 0.5
+  weight:
+    enabled: false
+    epsilon0: 0.01
+    kappa: 1.0
+    schedule: tighten
+    anchor: pre_compression
+    eps_floor: 0.0
+    mode: hard
+    spectral:
+      mode: none
+      rank_ratio: 0.99
+      min_dim: 8
+  ramp:
+    enabled: true
+    steps: 20
+  diagnostics:
+    effective_rank:
+      enabled: false

@@ -1,0 +1,171 @@
+# V165 = 0.625 / 60+60 / seed2 / --bn-eval-dual(逐期 dual 读数).
+# 目的: (a) 门格 0.625 的种子方差(V162 seed1 plateau 0.8474); (b) 用现成 dual 开关在真实臂上逐期记录
+# "原样读数 vs 200batch 无增强重估", 给 METHOD 11 的评测协议一节补线上证据.
+# dual 只加一列 valbn, 不改 val_acc/plateau/训练轨迹, 不构成配方改动.
+# V159 = 0.625 娓呮磥 seed2 (V153 鏄?seed1). 鐩殑: 闄″潯娈?(0.618->0.643
+# 鎺?2.9pt) 鐨勭浜?seed, 楠岃瘉鍙伴樁浣嶇疆鏄惁闅?seed 婕傜Щ.
+# 闄?seed/out 澶栦笌 V153 瀹屽叏涓€鑷?
+# V153 = 0.625 娓呮磥 (骞冲彴鏈熷彛寰? 0.60 -> 0.8609(-3.6pt), 0.65 -> 0.8265(-7.0pt), 鎷愮偣鍦?0.60~0.65, 浜屽垎)
+# 鐞嗙敱: 楂樼█鐤忔涓夋钂搁鍧囪瀹炶瘉涓鸿礋鏀剁泭(V141 w_skip 63/63, KD 鍙楁帶 A/B -1.1~-2.1pt),
+# 鍏堢敤绾?CE 鍙ｅ緞鎶婄粨鏋勫閲忓墠娌块噺鍑? 鍐嶅喅瀹氭槸鍚﹀姞鍥?KD.
+# V134 0.70 鍏ㄥ紑鍗忚: decision(gs2/margin)+feature+weight(eps0.01)+ref_kl 鍏ㄥ紑, 8bit, 50j+20cd, lr 0.05 SGD
+# V108  闀垮懆鏈?12ep) 50% 鍩哄噯 s1: 鍓灊绐楀彛 3->6 鏈? 姣忔湡 37 缁?# 鐢ㄦ埛鍙ｅ緞: 30% 涓婂悇鑷傛尋鍦?0.84~0.866 宸笉鍑轰笢瑗?-> 鎹?50% 鎷夊紑宸窛
+# 棰勭畻: prune_shape linear + --prune-end-ratio 0.50 -> spars 0.167/0.334/0.499
+# V80  det+margin@gs4 s1 浣?**鍏?BN 閲嶄及** (--no-bn-recalib)
+# 瀵圭収 V73(0.8577): 姣忔湡 step0/step388 鍚勯噸浼颁竴娆?脳6 鏈?= 12 娆?脳 3.0s 鈮?36s(=11% 鏃堕棿)
+# 闂: 杩欎唤寮€閿€鎹㈠埌浜嗕粈涔? 鑻?acc 涓嶉檷 => 鐩存帴鐮嶆帀杩欐潯閲嶄及璺緞
+# V73_DET_GS4_S1 - 娲剧敓鑷?V39: det + margin@gs4 seed1 鈥?纭畾鎬у熀绾?# 闂: 鏉冮噸灞傝氨鎶曞奖鍦?蔚0.01 涓嬪嚑涔庝笉瑙﹀３(V38 w_dev_mean=0.48蔚), 閭ｄ箞鎶婂畠鏁村鍏虫帀鏄惁鏃犳崯?
+# 鑻ユ棤鎹?=> 鏉冮噸灞傛寮忓彛寰?= 鍏抽棴(鍙暀璇婃柇寮€鍏?, 涓嶅啀浣滀负閰嶆柟椤?
+# V38 = V27(0.8640, 鏈壀灞?ellipsoid eps0.01, KL 鍥犲瓙鍏? + kl_temp=0.5 / kl_gamma=1.0
+# 鍗曞洜瀛? 鎶婇€愭牱鏈?KL 闄嶇淮杩?sample_w 鐨勬牱鏈瓫閫? 瀵圭収 V27 閲忓噣鏁堝簲銆?# 涓?V5b 鐨勫敮涓€宸埆 = distill 鎵撳紑銆傛暀甯堝彇鍘嬬缉鍓?FP32 璧风偣(outputs/warmup_fp, mode=baseline, ep100)锛?# 浣滀负闈欐€?T_hist锛堣法鐩綍 source_dir锛夈€?# reward 鐢ㄨ繛缁?margin 褰㈡€侊紙correctness_mode=margin + advantage.mode=signed锛夛紝
+# 鐢ㄦ潵楠岃瘉"浜屽€?reward 浼樺娍濉屾垚甯告暟"鍦?CIFAR 30% 鍓灊涓嬫槸鍚﹀悓鏍峰彂鐢熴€乵argin 鑳藉惁鏁戝洖銆?
+model:
+  name: resnet20
+  norm: cifar
+device: cuda
+
+modes: daco
+quant_mode: weight_only
+
+epochs: 60
+cooldown_epochs: 60
+warmup_epochs: 0
+seed: 2
+deterministic: true
+lr: 0.05
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+
+dataset:
+  name: cifar10
+  data_dir: datasets/cifar10
+  batch_size: 128
+  train_subset: 0
+  num_workers: 4
+  eval_batch_size: 256
+  eval_subset: 0
+  bn_subset: 10000
+  normalization:
+    mean: [0.4914, 0.4822, 0.4465]
+    std: [0.2023, 0.1994, 0.2010]
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0001
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+prototypes:
+  max_samples: 0
+
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+init_from: outputs/full_sgd_sp03/checkpoints/resnet20_daco_final.pt
+out: outputs/cifar_v166_s2_sp625_cool60_sbias
+ckpt_every: 1
+bn_recalib_cooldown: false
+
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: rcajs
+# 尺寸偏置 beta=1.0: 同 dead 下把死亡推向宽通道(elem0 抬升), 与 V165(seed2) 配对
+prune_size_bias: 1.0
+
+logging:
+  level: info
+
+compression:
+  fixed_bit_wt: 8
+  target_group_sparsity: 0.625
+  bit_reduction: 0
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+
+distill:
+  enabled: true
+
+  teacher:
+    source: trajectory
+    hist:
+      enabled: true
+      max_count: 1
+      require_warmup_mid: false
+      coordinate: compression
+      admit_acc_delta: 0.065
+      dynamic: false
+      source_dir: outputs/warmup_fp
+      source_mode: baseline
+      extra_source_dir: outputs/cifar_v20_pos_feat05_bnimm_bs256
+      extra_source_mode: daco
+      extra_source_epochs: [6]
+      bn_recalib: true
+    cf:
+      enabled: true
+      implement: shadow
+
+  decision:
+    enabled: false
+    group_size: 2
+    augment_modes: [identity, crop, flip, color, cutout, rotate]
+    severity: mid
+    reward:
+      correctness: true
+      correctness_mode: margin
+      margin_temp: 1.0
+      teacher_agreement: 1.0
+      clean_consistency: 0.5
+    advantage:
+      normalize_std: false
+      mode: positive
+    ref_kl:
+      enabled: true
+      mode: sample_w
+      beta: 0.0
+      max_teachers: 2
+      weight_temp: 1.0
+      weight_dir: gap
+      kl_temp: 0.5
+      kl_gamma: 1.0
+
+  feature:
+    enabled: false
+    taps: [layer2, layer3]
+    divergence: forward
+    budget: uniform
+    alpha: 0.5
+
+  weight:
+    enabled: false
+    epsilon0: 0.01
+    kappa: 1.0
+    schedule: tighten
+    anchor: pre_compression
+    eps_floor: 0.0
+    mode: hard
+    spectral:
+      mode: none
+      rank_ratio: 0.99
+      min_dim: 8
+
+  ramp:
+    enabled: true
+    steps: 20
+
+  diagnostics:
+    effective_rank:
+      enabled: false
