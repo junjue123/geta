@@ -2495,6 +2495,12 @@ def run_experiment(args, mode):
         # ("假崩", 见 VERIFY 208)。重估完立刻还原 BN 缓冲, 保证训练轨迹不变。
         v_acc_bn = None
         if getattr(args, "bn_eval_dual", False) and (bn_loader is not None):
+            # [RNG 隔离] dual 段多跑 200 batch 前向 + 10000 张 eval, 会消耗主进程
+            # torch RNG; num_workers>0 时增强种子由主进程 RNG 派生 -> 训练轨迹被改。
+            # 实测同一配置 8 期: 无 dual 0.8750, 有 dual 0.8805(+0.55pt, 伪增益)。
+            # 这里保存/复原 RNG, 使 dual 真正"只读"。
+            _rng_cpu = torch.get_rng_state()
+            _rng_cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
             _snap = [(mm, mm.running_mean.clone(), mm.running_var.clone(),
                       getattr(mm, "num_batches_tracked", None))
                      for mm in model.modules() if isinstance(mm, nn.BatchNorm2d)]
@@ -2509,6 +2515,9 @@ def run_experiment(args, mode):
                     mm.running_var.copy_(rv)
                     if nb is not None and getattr(mm, "num_batches_tracked", None) is not None:
                         mm.num_batches_tracked.copy_(nb)
+                torch.set_rng_state(_rng_cpu)
+                if _rng_cuda is not None:
+                    torch.cuda.set_rng_state_all(_rng_cuda)
             _log("BN", f"{mode} ep{ep + 1} dual val_asis={v_acc:.4f} "
                        f"val_bn={v_acc_bn:.4f} d={v_acc_bn - v_acc:+.4f} ({_n_dual} batch)")
         m = collect_metrics(opt)
