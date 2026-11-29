@@ -1,10 +1,8 @@
-# 2026-11-29 第三个激活热点: stage 首 conv(通道翻倍处)激活 8bit
-#   c1a8 0.8732 -> c1a8+l20a8 0.8746; 本臂再加 layer3.0.conv1, 验证"每 stage 首个 conv"这条规则
-# 其余与 l20a8 完全一致: 权重全 4bit / 零剪枝 / 无蒸馏 / clip 0.45 / CLE / 8 期 / seed2 / bs128
-model: resnet20
+# 2026-11-30 05:25  前沿臂延长到 20 期（无蒸馏），探延长训练的边际饱和点
+#   依据: 8 期 0.8749(-2.15) -> 12 期 0.8814(-1.53), +0.65pt 纯训练预算收益
 modes: daco
 quant_mode: weight_and_activation
-epochs: 8
+epochs: 20
 cooldown_epochs: 0
 warmup_epochs: 0
 seed: 2
@@ -47,7 +45,7 @@ debug:
   log:
     qparam: info
     bitdist: debug
-out: outputs/quant4_c1a8_s3conv
+out: outputs/quant4_c1a8_s3conv_20ep
 ckpt_every: 1
 bn_recalib_cooldown: false
 prune_shape: linear
