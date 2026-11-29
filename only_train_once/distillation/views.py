@@ -54,18 +54,25 @@ def _color_jitter(x, scale, gen):
 
 
 def _cutout(x, size, gen):
-    """随机置零一个方块(归一化空间里 0 = 均值色)。"""
+    """随机置零一个方块(归一化空间里 0 = 均值色)。
+
+    性能: 原实现逐样本 python 循环(b=128 -> 128 次 index 赋值, 每步 cutout 会被
+    调用两次 -> 256 次 kernel launch), 实测 make_views 全程 12.55ms 而 GPU 空转。
+    改成一次 mask + masked_fill: 随机序列不变(randint 仍是 (b,) 同 generator),
+    每个样本置零的方块与旧实现完全一致。
+    """
     if size <= 0:
         return x
     b, c, h, w = x.shape
     size = min(size, h, w)
-    ys = torch.randint(0, h - size + 1, (b,), generator=gen)
-    xs = torch.randint(0, w - size + 1, (b,), generator=gen)
-    out = x.clone()
-    for i in range(b):
-        y0, x0 = int(ys[i].item()), int(xs[i].item())
-        out[i, :, y0:y0 + size, x0:x0 + size] = 0.0
-    return out
+    ys = torch.randint(0, h - size + 1, (b,), generator=gen).to(x.device)
+    xs = torch.randint(0, w - size + 1, (b,), generator=gen).to(x.device)
+    ar = torch.arange(h, device=x.device).view(1, h, 1)
+    ac = torch.arange(w, device=x.device).view(1, 1, w)
+    yy = ys.view(b, 1, 1)
+    xx = xs.view(b, 1, 1)
+    mask = ((ar >= yy) & (ar < yy + size) & (ac >= xx) & (ac < xx + size))
+    return x.masked_fill(mask.unsqueeze(1), 0.0)
 
 
 def _rotate(x, deg, gen):
