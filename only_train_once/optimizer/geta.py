@@ -632,6 +632,9 @@ class GETA(BaseHybridSparseOptimizer):
         self.bit_cap_default = None
         self.bit_cap_map = {}
         self.bit_cap_drop_threshold = 2.0
+        self.bit_cap_slow_layers = []
+        self.bit_cap_slow_interval = 4
+        self.bit_cap_floor_map = {}
         self.bit_cap_step = 1
         self.bit_cap_floor = 2
         self._bit_cap_tight = {"weight": {}, "act": {}}
@@ -1423,11 +1426,14 @@ class GETA(BaseHybridSparseOptimizer):
         return max(cap, int(getattr(self, "bit_cap_floor", 2)))
 
     def update_bit_caps(self, bit_layers):
-        """每期一次的收紧: cap - 当前位宽 > threshold 时 cap 减 step(不低于 floor)。
+        """每期一次的"平滑下降": 各层按自己的车道降上限, 不做全局一刀切。
 
-        行为解读: 该层已经证明能承受 >threshold 的位宽下降, 就允许它的上限再降一格,
-        用"已证容忍度"逐期逼近前沿; 没掉下去的层保持原上限, 不被连坐。
-        每期最多跑一次(用 curr_pruning_period 去重)。
+        动机(用户口径): 全局约束会把需要高精度的层一起压低; 这里让大部分层每期降
+        bit_cap_step, 少数层(bit_cap_slow_layers, 如 conv1)每 bit_cap_slow_interval 期
+        才降一格, 于是"能压的先压下去, 该保的慢慢降"。
+
+        每层下限 = bit_cap_floor_map.get(layer, bit_cap_floor)。
+        仅在 bit_cap_mode=per_layer 时生效; 每期最多一次(curr_pruning_period 去重)。
         """
         if str(getattr(self, "bit_cap_mode", "off") or "off").lower() != "per_layer":
             return 0
@@ -1437,29 +1443,44 @@ class GETA(BaseHybridSparseOptimizer):
         if self.__dict__.get("_bit_cap_last_period") == pid:
             return 0
         self._bit_cap_last_period = pid
-        thr = float(getattr(self, "bit_cap_drop_threshold", 2.0))
+        n_period = self.__dict__.setdefault("_bit_cap_n_period", 0)
+        self._bit_cap_n_period = n_period + 1
+
         step = max(1, int(getattr(self, "bit_cap_step", 1)))
-        floor = int(getattr(self, "bit_cap_floor", 2))
-        tight = self.__dict__.setdefault("_bit_cap_tight", {"weight": {}, "act": {}})
+        slow = set(getattr(self, "bit_cap_slow_layers", []) or [])
+        iv = max(1, int(getattr(self, "bit_cap_slow_interval", 4)))
+        fl_floor = int(getattr(self, "bit_cap_floor", 2))
+        fl_map = getattr(self, "bit_cap_floor_map", {}) or {}
+        cur_store = self.__dict__.setdefault("_bit_cap_tight", {"weight": {}, "act": {}})
         changed = []
         for layer, bits in bit_layers.items():
             if not isinstance(bits, dict):
                 continue
             for kind, key in (("weight", "weight"), ("act", "activation")):
-                cur = bits.get(key)
-                if cur is None:
+                if bits.get(key) is None:
                     continue
                 cap = self._bit_cap_of(layer, kind)
-                if cap - int(cur) > thr and cap - step >= floor:
-                    tight[kind][layer] = cap - step
-                    changed.append((layer, kind, cap, cap - step, int(cur)))
+                floor = max(int(fl_map.get(layer, fl_floor)),
+                            int(getattr(self, "min_bit_wt", 2)) if kind == "weight"
+                            else int(getattr(self, "min_bit_act", 2)))
+                if layer in slow and n_period % iv != 0:
+                    continue
+                new = max(cap - step, floor)
+                if new < cap:
+                    cur_store[kind][layer] = new
+                    changed.append((layer, kind, cap, new))
         from only_train_once.utils.log_switches import on as _on
-        if _on("bitcap") and changed:
+        if _on("bitcap"):
+            caps = [self._bit_cap_of(l, "weight") for l in bit_layers]
             self.logger.info(
-                "[DACO][BITCAP] period=%s tightened=%d %s"
-                % (pid, len(changed),
-                   " ".join("%s/%s %d->%d@bit%d" % c for c in changed[:8]))
-            )
+                "[DACO][BITCAP] period=%s n_period=%s wt_cap[min/med/max]=%d/%d/%d "
+                "changed=%d %s"
+                % (pid, self._bit_cap_n_period,
+                   min(caps) if caps else 0,
+                   sorted(caps)[len(caps) // 2] if caps else 0,
+                   max(caps) if caps else 0,
+                   len(changed),
+                   " ".join("%s/%s %d->%d" % c for c in changed[:8])))
         return len(changed)
 
     def _clamp_bit(self, raw, lo, hi, tag, layer_name, store):

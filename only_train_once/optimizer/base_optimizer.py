@@ -57,6 +57,9 @@ class BaseOptimizer(Optimizer):
             if variant == "sgd" and quant_adam:
                 self._compute_grad_variant_mixed(group, use_foreach)
                 continue
+            if variant == "muon":
+                self._compute_grad_variant_muon(group)
+                continue
             is_adam = variant == "adam" or variant == "adamw"
             first_bias_correction = (
                 1.0 - group["first_momentum"] ** self.num_steps if is_adam else None
@@ -114,6 +117,78 @@ class BaseOptimizer(Optimizer):
             sub["params"] = w_params
             sub["grad_variant"] = group["grad_variant"]
             fn(sub, False, None, None)
+
+    @staticmethod
+    def _newton_schulz5(G, steps=5):
+        """Newton-Schulz 五次迭代: 把矩阵近似正交化(只改方向, 不改秩)。
+
+        系数取 Keller Jordan 版 (a, b, c) = (3.4445, -4.7750, 2.0315), 5 步足够
+        让奇异值收敛到 1 附近; 全程 float32 计算, 单层 576 维内矩阵开销可忽略。
+        """
+        a, b, c = 3.4445, -4.7750, 2.0315
+        X = G.float()
+        n = X.norm()
+        if not torch.isfinite(n) or float(n) <= 1e-12:
+            return G
+        X = X / n
+        transposed = X.size(0) > X.size(1)
+        if transposed:
+            X = X.t()
+        for _ in range(steps):
+            A = X @ X.t()
+            Bm = b * A + c * (A @ A)
+            X = a * X + Bm @ X
+        if transposed:
+            X = X.t()
+        return X.to(G.dtype)
+
+    def _compute_grad_variant_muon(self, group, ns_steps=5):
+        """主 variant = muon: >=2D 权重走 Newton-Schulz 正交化的动量, 其余走 Adam。
+
+        为什么量化参数仍走 Adam: 它们的梯度是对整个 tensor 求和(量级可达 1e9),
+        正交化对 1D 张量没有意义, 固定步长会一步爆炸 —— 与 sgd 混合模式同一理由。
+
+        量级对齐: 正交化只换方向, 这里再把步长 RMS 拉回与动量一致, 这样 lr 与
+        sgd/adam 臂可直接比较 (裸 NS 输出元素尺度 ~1/sqrt(fan), 同 lr 会几乎不动)。
+        """
+        q_names, q_params, r_names, r_params = [], [], [], []
+        for n, p in zip(group["p_names"], group["params"]):
+            if p.grad is None:
+                continue
+            if self._is_quant_param(n):
+                q_names.append(n)
+                q_params.append(p)
+            else:
+                r_names.append(n)
+                r_params.append(p)
+
+        if q_names:
+            beta1, beta2 = 0.9, 0.999
+            bc1 = 1.0 - beta1 ** self.num_steps
+            bc2 = 1.0 - beta2 ** self.num_steps
+            sub = dict(group)
+            sub["p_names"] = q_names
+            sub["params"] = q_params
+            sub["first_momentum"] = beta1
+            sub["second_momentum"] = beta2
+            self._compute_grad_variant_foreach(sub, True, bc1, bc2)
+
+        wd = group["weight_decay"]
+        mom = float(group["first_momentum"] or 0.0)
+        damp = float(group["dampening"] or 0.0)
+        for n, p in zip(r_names, r_params):
+            g = torch.clone(p.grad.data).detach()
+            if wd is not None:
+                g += wd * p.data
+            if mom > 0.0 or damp > 0.0:
+                g = self.get_first_momentum_grad(n, mom, damp, g)
+            if p.dim() >= 2:
+                flat = g.reshape(g.shape[0], -1)
+                o = self._newton_schulz5(flat, ns_steps)
+                rms_m = flat.pow(2).mean().sqrt()
+                rms_o = o.pow(2).mean().sqrt().clamp_min(1e-12)
+                g = (o * (rms_m / rms_o)).reshape(g.shape)
+            group["grad_variant"][n] = g
 
     def _compute_grad_variant_legacy(
         self, group, is_adam, first_bias_correction, second_bias_correction
