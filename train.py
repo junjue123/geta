@@ -240,6 +240,7 @@ PAPER_DEFAULTS = dict(
     bit_cap_slow_interval=4,
     bit_cap_floor_map=None,
     bit_cap_pin=True,
+    qm_refit="off",
     # 固定权重位宽: 非 None 时覆盖 min/max_bit_wt 并关闭 bit_reduction,
     # 让量化只学 scale/zero-point, 不再发生 16->14->12... 的自动降档。
     fixed_bit_wt=None,
@@ -730,6 +731,78 @@ def _apply_act_bypass(model, layers):
                 _log("QUANT", f"激活量化例外: {name}")
     _log("QUANT", f"激活量化例外层 {sorted(ls)} -> 命中 {hit} 个量化层, "
                   f"其中 {sum(1 for n, m in model.named_modules() if getattr(m, 'act_bypass', False))} 层生效")
+
+
+_QREFIT_ON = ("weight", "on", "mse", "true", "1")
+
+
+def _cap_for_scale(name, kind="weight"):
+    """该层的位宽上限（把重校准得到的 d 夹回合法区间）。"""
+    mode = str(PAPER_DEFAULTS.get("bit_cap_mode", "off") or "off").lower()
+    key = "bit_cap_map" if kind == "weight" else "bit_cap_map_act"
+    mx = "max_bit_wt" if kind == "weight" else "max_bit_act"
+    if mode != "per_layer":
+        return int(PAPER_DEFAULTS.get(mx, 4))
+    for k, v in dict(PAPER_DEFAULTS.get(key) or {}).items():
+        if name == k or name.endswith("." + k):
+            return int(v)
+    return int(PAPER_DEFAULTS.get("bit_cap_default", 4))
+
+
+def _q_mse(w, d, q_m):
+    d = float(d)
+    if d <= 1e-8:
+        return float("inf")
+    qmax = max(1.0, round(q_m / d))
+    r = d * torch.clamp(torch.round(w / d), -qmax, qmax) - w
+    return float((r * r).mean())
+
+
+def _qm_refit_step(model, ep, mode):
+    """每期把 per-layer 权重步长按 MSE 解析重校准（qm_refit 关闭时是空操作）。
+
+    动机: 步长的 STE 梯度只有 -g*(w-q*d)/d 一个通道（主梯度 dL/dw 恒等于 1，量化噪声全盲），
+    残差项符号逐元素交替、期望近零，GD 学出来的 d 更接近噪声而非估计。
+    这里直接解 min_d || d*clamp(round(w/d), +-qmax) - w ||^2:
+    先按 bit 栅格铺点、再在最优点附近做乘子细化；代价约 20 层 * 20 次元素级运算/期。
+    """
+    if str(PAPER_DEFAULTS.get("qm_refit", "off") or "off").lower() not in _QREFIT_ON:
+        return 0
+    lo_bit = max(int(PAPER_DEFAULTS.get("min_bit_wt", 4)), 2)
+    span, n_ref = (0.70, 1.45), 16
+    done, rel = 0, []
+    for name, m in model.named_modules():
+        if not hasattr(m, "d_quant_wt") or not hasattr(m, "weight"):
+            continue
+        w = m.weight.detach().float()
+        if not torch.isfinite(w).all():
+            continue
+        q_m = float(m.q_m_wt.detach().abs().reshape(-1)[0])
+        if q_m <= 1e-8:
+            continue
+        cap = max(_cap_for_scale(name), lo_bit)
+        lo = q_m / (2 ** (cap - 1) - 1)
+        hi = q_m / (2 ** (lo_bit - 1) - 1)
+        best_d, best_e = None, float("inf")
+        for b in range(lo_bit, cap + 1):
+            d = min(max(q_m / (2 ** (b - 1) - 1), lo), hi)
+            e = _q_mse(w, d, q_m)
+            if e < best_e:
+                best_d, best_e = d, e
+        if best_d is None:
+            continue
+        for s in torch.linspace(span[0], span[1], n_ref).tolist():
+            d = min(max(best_d * s, lo), hi)
+            e = _q_mse(w, d, q_m)
+            if e < best_e:
+                best_d, best_e = d, e
+        m.d_quant_wt.data.fill_(float(best_d))
+        done += 1
+        rel.append(best_e / (float((w * w).mean()) + 1e-12))
+    if done:
+        _log("QREFIT", "ep%d 权重步长按 MSE 重校准 %d 层, rel_mse %.4f~%.4f (STE 退出 d 更新)"
+                       % (ep + 1, done, min(rel), max(rel)))
+    return done
 
 
 _QP_SNAP = {}
@@ -2206,6 +2279,8 @@ def run_experiment(args, mode):
     runtime = None
     runtime_ready = False
     for ep in range(start_ep, total):
+        # 每期起始按 MSE 解析重校准权重步长（qm_refit 关闭时为空操作）
+        _qm_refit_step(model, ep, mode)
         phase = ("warmup" if ep < warmup
                  else "joint" if ep < warmup + joint
                  else "cooldown")
@@ -2242,6 +2317,8 @@ def run_experiment(args, mode):
             model = model.to(device)
             _apply_act_bypass(model, PAPER_DEFAULTS.get("act_bypass_layers"))
             model.train(was_training)
+            # 刚转量化: 立刻把步长锚到 MSE 最优
+            _qm_refit_step(model, ep, mode)
             oto, opt = build_optimizer(model, dummy, device, mode, joint, log_dir,
                                        variant=args.variant, lr=args.lr, first_momentum=args.momentum,
                                        lr_quant=args.lr_quant,
