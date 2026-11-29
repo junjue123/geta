@@ -634,6 +634,7 @@ class GETA(BaseHybridSparseOptimizer):
         self.bit_cap_drop_threshold = 2.0
         self.bit_cap_slow_layers = []
         self.bit_cap_slow_interval = 4
+        self.bit_cap_pin = True
         self.bit_cap_floor_map = {}
         self.bit_cap_step = 1
         self.bit_cap_floor = 2
@@ -1446,7 +1447,10 @@ class GETA(BaseHybridSparseOptimizer):
         n_period = self.__dict__.setdefault("_bit_cap_n_period", 0)
         self._bit_cap_n_period = n_period + 1
 
-        step = max(1, int(getattr(self, "bit_cap_step", 1)))
+        step = int(getattr(self, "bit_cap_step", 1))
+        if step <= 0:
+            # 0 = 不下降: 上限固定, 等价"纯分层定宽"(只放开需要高精度的层)
+            return 0
         slow = set(getattr(self, "bit_cap_slow_layers", []) or [])
         iv = max(1, int(getattr(self, "bit_cap_slow_interval", 4)))
         fl_floor = int(getattr(self, "bit_cap_floor", 2))
@@ -1686,6 +1690,10 @@ class GETA(BaseHybridSparseOptimizer):
             t_quant_wt = params[idx["t_wt"]].data if "t_wt" in idx else None
             d_quant_min = self._d_quant_helper(
                 self._bit_cap_of(layer_name, "weight"), q_m_wt, t_quant_wt)
+            if (getattr(self, "bit_cap_pin", False)
+                    and str(getattr(self, "bit_cap_mode", "off")).lower() == "per_layer"):
+                # 钉在 cap 上: 位宽完全由 cap 时间表决定, 不被 GD 往下拖
+                d_quant_max = d_quant_min
             d_quant_max = self._d_quant_helper(self.min_bit_wt, q_m_wt, t_quant_wt)
             if _anneal is not None and t_quant_wt is not None:
                 # 位宽逐步逼近: 相对上一期锚点, 本期最多降 bit_anneal_step bit.
@@ -1773,6 +1781,9 @@ class GETA(BaseHybridSparseOptimizer):
             t_quant_act = params[idx["t_act"]].data if "t_act" in idx else None
             d_quant_min = self._d_quant_helper(
                 self._bit_cap_of(layer_name, "act"), q_m_act, t_quant_act)
+            if (getattr(self, "bit_cap_pin", False)
+                    and str(getattr(self, "bit_cap_mode", "off")).lower() == "per_layer"):
+                d_quant_max = d_quant_min
             d_quant_max = self._d_quant_helper(min_bit, q_m_act, t_quant_act)
             params[i_d].data.clamp_(min=d_quant_min, max=d_quant_max)
 

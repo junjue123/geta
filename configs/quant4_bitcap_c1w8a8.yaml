@@ -66,11 +66,13 @@ compression:
   bit_cap_map:
     conv1: 8
   bit_cap_drop_threshold: 2
-  bit_cap_step: 1
+  bit_cap_step: 0
   bit_cap_floor: 2
   bit_reduction: 0
   min_bit_act: 4
-  max_bit_act: 4
+  max_bit_act: 8
+  bit_cap_map_act:
+    conv1: 8
   phi_b_threshold: 1.0
   phi_a_threshold: 1.0
   bit_schedule: auto

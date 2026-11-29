@@ -239,6 +239,7 @@ PAPER_DEFAULTS = dict(
     bit_cap_slow_layers=None,
     bit_cap_slow_interval=4,
     bit_cap_floor_map=None,
+    bit_cap_pin=True,
     # 固定权重位宽: 非 None 时覆盖 min/max_bit_wt 并关闭 bit_reduction,
     # 让量化只学 scale/zero-point, 不再发生 16->14->12... 的自动降档。
     fixed_bit_wt=None,
@@ -850,6 +851,7 @@ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
         opt.bit_cap_floor = int(PAPER_DEFAULTS.get("bit_cap_floor", 2))
         opt.bit_cap_slow_layers = list(PAPER_DEFAULTS.get("bit_cap_slow_layers") or [])
         opt.bit_cap_slow_interval = int(PAPER_DEFAULTS.get("bit_cap_slow_interval", 4))
+        opt.bit_cap_pin = bool(PAPER_DEFAULTS.get("bit_cap_pin", True))
         opt.bit_cap_floor_map = dict(PAPER_DEFAULTS.get("bit_cap_floor_map") or {})
         _log("QUANT", f"bit_cap_mode=per_layer default={opt.bit_cap_default} "
                       f"map={opt.bit_cap_map} drop_thr={opt.bit_cap_drop_threshold} "
