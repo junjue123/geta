@@ -36,6 +36,7 @@ def calibrate_activation_quant(
     num_bits: int = 16,
     logger=None,
     clip_ratio: float = 1.0,
+    clip_ratio_map: Dict[str, float] = None,
 ) -> Dict[str, Dict[str, float]]:
     """用真实前向重设激活量程(q_m_act / d_quant_act)。
 
@@ -104,13 +105,16 @@ def calibrate_activation_quant(
     denom = float(2 ** (num_bits - 1) - 1)
     out = {}
     for name, m in layers:
-        qmax = ranges.get(name, 0.0) * float(clip_ratio)
+        _ratio = float(clip_ratio)
+        if clip_ratio_map:
+            _ratio = float(clip_ratio_map.get(name, _ratio))
+        qmax = ranges.get(name, 0.0) * _ratio
         if qmax <= 0.0:
             continue
         m.q_m_act.data.fill_(qmax)
         m.d_quant_act.data.fill_(qmax / denom)
         out[name] = {"act_absmax": ranges.get(name, 0.0), "q_m_act": qmax,
-                     "d_quant_act": qmax / denom, "clip_ratio": float(clip_ratio)}
+                     "d_quant_act": qmax / denom, "clip_ratio": _ratio}
 
     if logger is not None:
         if out:
@@ -136,6 +140,7 @@ def model_to_quantize_model(
     calib_loader=None,
     calib_batches: int = 8,
     act_clip_ratio: float = 1.0,
+    act_clip_ratio_map: Dict[str, float] = None,
 ) -> nn.Module:
     """Convert model layers to quantized versions.
 
@@ -200,7 +205,8 @@ def model_to_quantize_model(
         if calib_loader is not None:
             calibrate_activation_quant(model, calib_loader, num_batches=calib_batches,
                                        num_bits=num_bits, logger=logger,
-                                       clip_ratio=act_clip_ratio)
+                                       clip_ratio=act_clip_ratio,
+                                       clip_ratio_map=act_clip_ratio_map)
         else:
             logger.warning(
                 "激活量化未校准: q_m_act 仍是按权重 max 初始化的, 激活会被大面积饱和 "

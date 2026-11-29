@@ -267,6 +267,9 @@ PAPER_DEFAULTS = dict(
     # 实测 per-layer MSE 最优 ≈0.41*absmax; 权重仍按 per-channel absmax 不裁。
     # 1.0 = 历史行为。该 ratio 只作用于激活, 不改权重上限。
     act_clip_ratio=1.0,
+    # 逐层激活 clip 比例 {层名: ratio}; 未覆盖的层回落 act_clip_ratio。
+    # 依据 PTQ per-layer MSE 搜索 (logs/q4_act_clip_ratio.json), 均值 0.412, conv1 0.9。
+    act_clip_ratio_map=None,
     # 不量化激活的层(权重仍量化)。逐层灵敏度: conv1 单层 w4a4 掉 2.83pt, 其余 ≤0.66pt。
     act_bypass_layers=None,
     # 跨通道均衡(CLE)强度, 0=关。把 conv 权重按输出通道缩放到同一量级, BN 的
@@ -654,7 +657,8 @@ def build_model(model_name, device, quant_mode="weight_and_activation",
 # 优化器构建
 # ===========================================================================
 
-def _calibrate_act_quant(model, loader, batches=8, tag="QUANT", ratio=1.0):
+def _calibrate_act_quant(model, loader, batches=8, tag="QUANT", ratio=1.0,
+                         ratio_map=None):
     """按真实前向重设激活量程。
 
     initialize_quant_layer 只有权重信息, quant_mode=W+A 时把"权重的 max"当激活量程,
@@ -665,7 +669,8 @@ def _calibrate_act_quant(model, loader, batches=8, tag="QUANT", ratio=1.0):
     try:
         from only_train_once.quantization.quant_model import calibrate_activation_quant
         r = calibrate_activation_quant(model, loader, num_batches=int(batches),
-                                       num_bits=16, clip_ratio=float(ratio))
+                                       num_bits=16, clip_ratio=float(ratio),
+                                       clip_ratio_map=ratio_map)
         if r:
             v = sorted(r.values(), key=lambda d: d["act_absmax"])
             _log(tag, f"激活量程校准(clip_ratio={ratio:g}): {len(r)} 层, "
@@ -2115,7 +2120,8 @@ def run_experiment(args, mode):
     if want_quant and not defer_quant and args.quant_mode != "weight_only":
         _calibrate_act_quant(model, trainloader,
                              batches=getattr(args, "quant_calib_batches", 8),
-                             ratio=PAPER_DEFAULTS.get("act_clip_ratio", 1.0))
+                             ratio=PAPER_DEFAULTS.get("act_clip_ratio", 1.0),
+                             ratio_map=PAPER_DEFAULTS.get("act_clip_ratio_map"))
     log_dir = os.path.join(args.out, "logs", mode)
     oto, opt = build_optimizer(model, dummy, device, mode, args.epochs, log_dir,
                                variant=args.variant, lr=args.lr, first_momentum=args.momentum,
@@ -2330,7 +2336,8 @@ def run_experiment(args, mode):
                 calib_loader=_calib,
                 calib_batches=int(getattr(args, "quant_calib_batches", 8))
                 if _calib is not None else 0,
-                act_clip_ratio=PAPER_DEFAULTS.get("act_clip_ratio", 1.0))
+                act_clip_ratio=PAPER_DEFAULTS.get("act_clip_ratio", 1.0),
+                act_clip_ratio_map=PAPER_DEFAULTS.get("act_clip_ratio_map"))
             model = model.to(device)
             _apply_act_bypass(model, PAPER_DEFAULTS.get("act_bypass_layers"))
             model.train(was_training)
