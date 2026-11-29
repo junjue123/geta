@@ -627,6 +627,14 @@ class GETA(BaseHybridSparseOptimizer):
         #   "step" 每期无条件降 bit_reduction (GETA 原始行为, 保持旧实验可复现)
         #   "auto" 只有 phi_b 越阈才降, 上限维持不动(让量化在位宽上自由学习)
         self.bit_schedule = bit_schedule
+        # 每层(参数组)独立位宽上限, 默认 off; off 时所有路径与历史臂逐位一致
+        self.bit_cap_mode = "off"
+        self.bit_cap_default = None
+        self.bit_cap_map = {}
+        self.bit_cap_drop_threshold = 2.0
+        self.bit_cap_step = 1
+        self.bit_cap_floor = 2
+        self._bit_cap_tight = {"weight": {}, "act": {}}
         self.grad_clip_min = grad_clip_min
         self.grad_clip_max = grad_clip_max
         self.verbose = verbose
@@ -1389,6 +1397,71 @@ class GETA(BaseHybridSparseOptimizer):
 
         return forget_rate, d_quant
 
+    def _bit_cap_of(self, layer_name, kind="weight"):
+        """该层(参数组)当前的位宽上限。
+
+        per_layer 模式下 = min(层覆盖值/默认值, 全局档位, 已被收紧的值)；
+        非 per_layer 时直接回全局档位，保证历史臂行为不变。
+        """
+        mode = str(getattr(self, "bit_cap_mode", "off") or "off").lower()
+        base = (int(self.max_bit_wt) if kind == "weight"
+                else int(getattr(self, "max_bit_act", 16)))
+        if mode != "per_layer":
+            return base
+        k = "weight" if kind == "weight" else "act"
+        _def = getattr(self, "bit_cap_default", None)
+        _def = base if _def is None else int(_def)
+        # 激活侧可单独给表(bit_cap_map_act); 未给时与权重共用一张表
+        _map = getattr(self, "bit_cap_map", {}) or {}
+        if kind != "weight":
+            _map = getattr(self, "bit_cap_map_act", None) or _map
+        cap = int((_map or {}).get(layer_name, _def))
+        cap = min(cap, base)
+        tight = getattr(self, "_bit_cap_tight", {}).get(k, {}).get(layer_name)
+        if tight is not None:
+            cap = min(cap, int(tight))
+        return max(cap, int(getattr(self, "bit_cap_floor", 2)))
+
+    def update_bit_caps(self, bit_layers):
+        """每期一次的收紧: cap - 当前位宽 > threshold 时 cap 减 step(不低于 floor)。
+
+        行为解读: 该层已经证明能承受 >threshold 的位宽下降, 就允许它的上限再降一格,
+        用"已证容忍度"逐期逼近前沿; 没掉下去的层保持原上限, 不被连坐。
+        每期最多跑一次(用 curr_pruning_period 去重)。
+        """
+        if str(getattr(self, "bit_cap_mode", "off") or "off").lower() != "per_layer":
+            return 0
+        if not isinstance(bit_layers, dict) or not bit_layers:
+            return 0
+        pid = int(getattr(self, "curr_pruning_period", -1))
+        if self.__dict__.get("_bit_cap_last_period") == pid:
+            return 0
+        self._bit_cap_last_period = pid
+        thr = float(getattr(self, "bit_cap_drop_threshold", 2.0))
+        step = max(1, int(getattr(self, "bit_cap_step", 1)))
+        floor = int(getattr(self, "bit_cap_floor", 2))
+        tight = self.__dict__.setdefault("_bit_cap_tight", {"weight": {}, "act": {}})
+        changed = []
+        for layer, bits in bit_layers.items():
+            if not isinstance(bits, dict):
+                continue
+            for kind, key in (("weight", "weight"), ("act", "activation")):
+                cur = bits.get(key)
+                if cur is None:
+                    continue
+                cap = self._bit_cap_of(layer, kind)
+                if cap - int(cur) > thr and cap - step >= floor:
+                    tight[kind][layer] = cap - step
+                    changed.append((layer, kind, cap, cap - step, int(cur)))
+        from only_train_once.utils.log_switches import on as _on
+        if _on("bitcap") and changed:
+            self.logger.info(
+                "[DACO][BITCAP] period=%s tightened=%d %s"
+                % (pid, len(changed),
+                   " ".join("%s/%s %d->%d@bit%d" % c for c in changed[:8]))
+            )
+        return len(changed)
+
     def _clamp_bit(self, raw, lo, hi, tag, layer_name, store):
         """把越界位宽钳回 [lo, hi]。
 
@@ -1432,8 +1505,8 @@ class GETA(BaseHybridSparseOptimizer):
             bw_wt = self._bit_width_helper(d_quant=d_wt, q_m=qm_wt, t_quant=t_wt)
             if bw_wt is not None:
                 bits["weight"] = self._clamp_bit(
-                    bw_wt, self.min_bit_wt, self.max_bit_wt, "weight",
-                    layer_name, _oob)
+                    bw_wt, self.min_bit_wt, self._bit_cap_of(layer_name, "weight"),
+                    "weight", layer_name, _oob)
                 last[layer_name] = bits["weight"]
             elif d_wt is not None:
                 bits["weight"] = int(last.get(layer_name, self.min_bit_wt))
@@ -1443,7 +1516,7 @@ class GETA(BaseHybridSparseOptimizer):
             if bw_act is not None:
                 bits["activation"] = self._clamp_bit(
                     bw_act, getattr(self, "min_bit_act", 2),
-                    getattr(self, "max_bit_act", 16), "act",
+                    self._bit_cap_of(layer_name, "act"), "act",
                     layer_name, _oob)
                 last[layer_name + "|act"] = bits["activation"]
             elif d_act is not None:
@@ -1590,7 +1663,8 @@ class GETA(BaseHybridSparseOptimizer):
                 continue
             q_m_wt = params[idx["qm_wt"]].data
             t_quant_wt = params[idx["t_wt"]].data if "t_wt" in idx else None
-            d_quant_min = self._d_quant_helper(self.max_bit_wt, q_m_wt, t_quant_wt)
+            d_quant_min = self._d_quant_helper(
+                self._bit_cap_of(layer_name, "weight"), q_m_wt, t_quant_wt)
             d_quant_max = self._d_quant_helper(self.min_bit_wt, q_m_wt, t_quant_wt)
             if _anneal is not None and t_quant_wt is not None:
                 # 位宽逐步逼近: 相对上一期锚点, 本期最多降 bit_anneal_step bit.
@@ -1670,13 +1744,14 @@ class GETA(BaseHybridSparseOptimizer):
             p.data.add_(g, alpha=-lr_quant)
 
         # Projection: 按 layer 索引直接取 q_m_act / t_quant_act
-        for idx in cache["layers"].values():
+        for layer_name, idx in cache["layers"].items():
             i_d = idx.get("d_act")
             if i_d is None or "qm_act" not in idx:
                 continue
             q_m_act = params[idx["qm_act"]].data
             t_quant_act = params[idx["t_act"]].data if "t_act" in idx else None
-            d_quant_min = self._d_quant_helper(max_bit, q_m_act, t_quant_act)
+            d_quant_min = self._d_quant_helper(
+                self._bit_cap_of(layer_name, "act"), q_m_act, t_quant_act)
             d_quant_max = self._d_quant_helper(min_bit, q_m_act, t_quant_act)
             params[i_d].data.clamp_(min=d_quant_min, max=d_quant_max)
 

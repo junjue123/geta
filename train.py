@@ -228,6 +228,14 @@ PAPER_DEFAULTS = dict(
     max_bit_act=16,
     # 位宽上限下降方式: "step" 每期无条件降(原行为) / "auto" 只有 phi_b 越阈才降
     bit_schedule="step",
+    # 每层(参数组)独立位宽上限: off 时行为不变; per_layer 时各自上限 + 掉得多就收紧
+    bit_cap_mode="off",
+    bit_cap_default=None,
+    bit_cap_map=None,
+    bit_cap_map_act=None,
+    bit_cap_drop_threshold=2.0,
+    bit_cap_step=1,
+    bit_cap_floor=2,
     # 固定权重位宽: 非 None 时覆盖 min/max_bit_wt 并关闭 bit_reduction,
     # 让量化只学 scale/zero-point, 不再发生 16->14->12... 的自动降档。
     fixed_bit_wt=None,
@@ -720,6 +728,53 @@ def _apply_act_bypass(model, layers):
                   f"其中 {sum(1 for n, m in model.named_modules() if getattr(m, 'act_bypass', False))} 层生效")
 
 
+_QP_SNAP = {}
+
+
+def _log_qparam(opt, mode, ep, tag=""):
+    """[QPARAM] 每期量化参数漂移: q_m_wt / q_m_act / d_quant_wt 的跨层均值。
+
+    动机: 4bit 的"可学量程"若实际不更新, 那 clip 区间 0.35~0.55 不敏感就不是巧合
+    而是死参数(STE 只把 q_m 梯度给 |x|>q_m 的元素, 长尾占比小 -> 步长可能小到看不见)。
+    这里给跨层均值 + 相对首期的漂移; 逐层细节留给 debug 档。
+    关闭时直接 return, 不进入任何张量运算或字符串拼接。
+    """
+    from only_train_once.utils.log_switches import on
+    if not on("qparam"):
+        return
+    acc = {"q_m_wt": [], "q_m_act": [], "d_quant_wt": [], "q_m_act_max": []}
+    for g in getattr(opt, "param_groups", []) or []:
+        names = g.get("p_names") or []
+        params = g.get("params") or []
+        if len(names) != len(params):
+            continue
+        for n, p in zip(names, params):
+            if not isinstance(n, str):
+                continue
+            for k in ("q_m_wt", "q_m_act", "d_quant_wt"):
+                if n.endswith(k):
+                    v = p.detach().float()
+                    acc[k].append(float(v.mean()) if v.numel() else 0.0)
+                    if k == "q_m_act":
+                        acc["q_m_act_max"].append(float(v.max()) if v.numel() else 0.0)
+    if not acc["q_m_wt"] and not acc["q_m_act"]:
+        return
+
+    def _m(k):
+        v = acc[k]
+        return sum(v) / len(v) if v else float("nan")
+
+    now = {k: _m(k) for k in ("q_m_wt", "q_m_act", "d_quant_wt")}
+    first = _QP_SNAP.setdefault(mode, dict(now))
+    dr = {k: (now[k] / first[k] - 1.0) if first[k] else float("nan") for k in now}
+    _log("QPARAM", f"{mode}{(' ' + tag) if tag else ''} ep{ep} "
+                   f"qm_wt={now['q_m_wt']:.4f} qm_act={now['q_m_act']:.4f} "
+                   f"(max {max(acc['q_m_act_max']) if acc['q_m_act_max'] else 0:.2f}) "
+                   f"d_wt={now['d_quant_wt']:.2e} "
+                   f"| drift% qm_wt={100*dr['q_m_wt']:+.2f} qm_act={100*dr['q_m_act']:+.2f} "
+                   f"(n={len(acc['q_m_wt'])}/{len(acc['q_m_act'])})")
+
+
 def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
                     variant="adam", lr=1e-3, lr_quant=1e-3, weight_decay=1e-4,
                     first_momentum=None,
@@ -782,6 +837,17 @@ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
     _t_clip = PAPER_DEFAULTS.get("t_clip", (0.1, 4.0))
     opt.t_clip = (float(_t_clip[0]), float(_t_clip[1]))
     opt.bit_anneal_step = PAPER_DEFAULTS.get("bit_anneal_step")
+    if str(PAPER_DEFAULTS.get("bit_cap_mode", "off") or "off").lower() == "per_layer":
+        opt.bit_cap_mode = "per_layer"
+        opt.bit_cap_default = PAPER_DEFAULTS.get("bit_cap_default")
+        opt.bit_cap_map = dict(PAPER_DEFAULTS.get("bit_cap_map") or {})
+        opt.bit_cap_map_act = dict(PAPER_DEFAULTS.get("bit_cap_map_act") or {})
+        opt.bit_cap_drop_threshold = float(PAPER_DEFAULTS.get("bit_cap_drop_threshold", 2.0))
+        opt.bit_cap_step = int(PAPER_DEFAULTS.get("bit_cap_step", 1))
+        opt.bit_cap_floor = int(PAPER_DEFAULTS.get("bit_cap_floor", 2))
+        _log("QUANT", f"bit_cap_mode=per_layer default={opt.bit_cap_default} "
+                      f"map={opt.bit_cap_map} drop_thr={opt.bit_cap_drop_threshold} "
+                      f"step={opt.bit_cap_step} floor={opt.bit_cap_floor}")
     if opt.bit_anneal_step is not None:
         _log("QUANT", f"bit_anneal_step={opt.bit_anneal_step}: 每层位宽每期最多降 {opt.bit_anneal_step} bit")
     if opt.qm_guard != "none":
@@ -817,6 +883,8 @@ def refresh_bit_layers(opt):
         except (KeyError, TypeError, ValueError):
             continue
     opt.bit_layers = bit_layers
+    if hasattr(opt, "update_bit_caps"):
+        opt.update_bit_caps(bit_layers)
     return bit_layers
 
 
@@ -2362,6 +2430,7 @@ def run_experiment(args, mode):
                       f"| lr {_lr_ep0:.2e}->{opt.param_groups[0]['lr']:.2e} "
                       f"{('| valbn %.4f ' % v_acc_bn) if v_acc_bn is not None else ''}"
                       f"| {time.time() - t_ep:.0f}s")
+        _log_qparam(opt, mode, ep + 1)
 
         history["epoch"].append(ep + 1)
         history["phase"].append(phase)

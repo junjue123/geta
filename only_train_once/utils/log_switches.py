@@ -42,6 +42,8 @@ DEFAULTS = {
     "quant_step": "off",      # d_quant 每步值
     "eps":        "off",      # ε-球逐步进度
     "teacher":    "off",      # 教师取样逐样本细节
+    "bitcap":     "info",     # [DACO][BITCAP] 每期每层位宽上限收紧摘要
+    "qparam":     "off",      # [QPARAM] 每期 q_m_wt/q_m_act/d_quant 跨层均值与漂移
 }
 
 
