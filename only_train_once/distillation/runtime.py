@@ -954,6 +954,11 @@ class DistillRuntime:
             adv = R - R.mean(dim=1, keepdim=True)
         if d["advantage"]["normalize_std"]:
             adv = adv / (R.std(dim=1, keepdim=True) + 1e-6)
+        # 232: 对错混合组掩码。全对/全错组在正确性维度上无信息; 若还按 margin 大小给梯度,
+        # 模型被推着"更自信"而非"更对"(v168/v169 末期训练集 acc 0.8851->0.8502 为证)。
+        _mixed = ((C.min(dim=1).values <= 0.5) & (C.max(dim=1).values >= 0.5)).float()
+        if bool(d["advantage"].get("boundary_only", False)):
+            adv = adv * _mixed.unsqueeze(1)
 
         LP = torch.stack(logps, dim=1)                      # [B, G]
         if adv_mode == "positive":
@@ -1008,6 +1013,10 @@ class DistillRuntime:
             # E4 的前置统计: 全对组/全错组的占比(全错组多才值得上教师路由)
             "all_right": float((C.min(dim=1).values > 0.5).float().mean()),
             "all_wrong": float((C.max(dim=1).values < 0.5).float().mean()),
+            # 232: 决策层"可动组"比例 —— 只有混合组能提供正确性梯度, 这是决策层的硬上限。
+            # 实测 gs2 只有 ~6%(all_right 0.93), gs8 应抬到 0.3+, 用这两个量验证"加组"是否真有效。
+            "mixed_ratio": float(_mixed.mean()),
+            "adv_cov": float((adv.abs() > 1e-9).float().mean()),
         }
         # 提前一期预警"dec 符号翻转": adv_pos 已在 stats 里, 不必新算。
         # fixref 实测 ep2 首采样点 0.918, 第二个就掉到 0.148, 同期 dec 从 +0.04

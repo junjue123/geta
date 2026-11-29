@@ -158,6 +158,10 @@ DISTILL_DEFAULTS = {
             "normalize_std": False,      # False = Dr.GRPO 形式(去 std)
             "mode": "positive",          # positive(只留正) | signed | fixed_ref | hybrid_ref(退化组才用固定参考)
             "decouple_norm": False,      # E2: 三路 reward 先各自组内 z-score 再加权(GDPO)
+            # 232: 只在"对错混合"的组给优势, 全对/全错组优势置 0。
+            # 动机: margin_temp>1 解饱和后, "两视图都对但 margin 一大一小"的组会拿到
+            # 非零优势 = 奖励置信度(v168/v169 ep12 训练集 acc 同步崩即此), boundary_only 掐掉它。
+            "boundary_only": False,
         },
         # soft_distill(mode=soft_distill 时生效): 纯一致性蒸馏, 不走 reward;
         # 教师固定为干净视图(views[0]=identity)在同一 BN 模式下的分布, detach。
