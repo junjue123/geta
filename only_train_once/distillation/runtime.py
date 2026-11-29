@@ -1774,10 +1774,14 @@ class DistillRuntime:
                 mask = (torch.rand_like(fs) >= ratio).float()
         # domain=alive: 教师侧同域置零, 死通道不再是重建目标; 分母取存活元素数
         ft_d = ft * alive if (alive is not None and tc == c) else ft
-        _den = (float(alive.sum()) * float(fs.shape[-2] * fs.shape[-1])
+        # 分母必须带 batch 维: 分子是 ((rec-ft_d)**2 * alive).sum() (对 B*C*H*W 求和),
+        # 只除 alive*H*W 会恰好把该项放大 B 倍(B=128 时 feat_layer2 0.2732->34.9701,
+        # 与 full 逐位吻合, feat_scale 0.0625->0.0005)。梯度上 scale=tr*ce/raw 能把 B
+        # 抵消, 但 raw/per-tap 读数与 scale_guard、tap_norm 的阈值都按 full 的全维均值口径
+        # 标定, 跨 tap 的 EMA 与 ref_floor 会因此失配, 故按 B*alive*H*W 归一。
+        _den = (float(fs.shape[0]) * float(alive.sum())
+                * float(fs.shape[-2] * fs.shape[-1])
                 if (alive is not None and tc == c) else 0.0)
-        # 注: 分子必须也乘 alive, 只缩小分母而分子仍含死通道误差会把该项放大 C/alive 倍
-        # (smoke 实测 feat 0.27->34.97, feat_scale 0.0625->0.0005)。
         alive_t = alive if _den > 0 else None
         # 先只更新 generator（学生特征 detach），再把 generator 放回学生图里，
         # 避免同一次 backward 同时累计学生和 generator 的梯度。
