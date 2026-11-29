@@ -1,0 +1,148 @@
+# 2026-11-30 04:0x  P1 协议(8ep 零剪枝) + 蒸馏开
+#   目的: 表 B 目前只覆盖"剪枝下的蒸馏净收益"(sp30 +0.68 / sp50 +0.90)。
+#   4bit 前沿臂(c1a8_s3conv 0.8752) 一直是零蒸馏 -> 这里补"零稀疏下的蒸馏净收益",
+#   检验蒸馏能否作为量化侧的精度回收模块(目标 -2.15pt -> 更靠近 -1pt)。
+#   其余与 c1a8_s3conv 完全一致: 权重全 4bit / 三处 stage 首 conv 激活 8bit / clip 0.45 / CLE / seed2
+epochs: 12
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 2
+init_from: outputs/warmup_fp/checkpoints/resnet20_baseline_ep100.pt
+deterministic: true
+lr: 0.01
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+dataset:
+  data_dir: datasets/cifar10
+  batch_size: 128
+  num_workers: 4
+  eval_batch_size: 256
+  normalization:
+    mean:
+    - 0.4914
+    - 0.4822
+    - 0.4465
+    std:
+    - 0.2023
+    - 0.1994
+    - 0.201
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0005
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+prototypes:
+  max_samples: 2000
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+  log:
+    qparam: info
+    bitdist: debug
+out: outputs/quant4_c1a8_s3conv_det1_12ep
+ckpt_every: 1
+bn_recalib_cooldown: false
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: fixed
+logging:
+  level: debug
+compression:
+  target_group_sparsity: 0.0
+  min_bit_wt: 2
+  max_bit_wt: 8
+  bit_cap_mode: per_layer
+  bit_cap_default: 4
+  bit_cap_map: {}
+  bit_cap_drop_threshold: 2
+  bit_cap_step: 0
+  bit_cap_floor: 2
+  bit_reduction: 0
+  min_bit_act: 4
+  max_bit_act: 8
+  # 三个 stage 首 conv 的激活侧放开到 8bit, 权重全 4bit
+  bit_cap_map_act:
+    conv1: 8
+    layer2.0.conv1: 8
+    layer3.0.conv1: 8
+  phi_b_threshold: 1.0
+  phi_a_threshold: 1.0
+  bit_schedule: auto
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+  act_clip_ratio: 0.45
+  weight_equalize: 1.0
+distill:
+  enabled: true
+  teacher:
+    source: trajectory
+    hist:
+      enabled: true
+      max_count: 1
+      require_warmup_mid: false
+      coordinate: compression
+      admit_acc_delta: 0.065
+      dynamic: false
+      source_dir: outputs/warmup_fp
+      source_mode: baseline
+      bn_recalib: true
+    cf:
+      enabled: true
+      implement: shadow
+  decision:
+    enabled: true
+    group_size: 2
+    augment_modes: [identity, crop, flip, color, cutout, rotate]
+    severity: mid
+    reward:
+      correctness: true
+      correctness_mode: margin
+      margin_temp: 1.0
+      teacher_agreement: 1.0
+      clean_consistency: 0.5
+    advantage:
+      normalize_std: false
+      mode: positive
+    ref_kl:
+      enabled: true
+      mode: sample_w
+      beta: 0.0
+      max_teachers: 2
+      weight_temp: 1.0
+      weight_dir: gap
+      kl_temp: 0.5
+      kl_gamma: 1.0
+  feature:
+    enabled: true
+    taps: [layer2, layer3]
+    divergence: forward
+    budget: uniform
+    alpha: 0.5
+  weight:
+    enabled: true
+    epsilon0: 0.01
+    kappa: 1.0
+    schedule: tighten
+    anchor: pre_compression
+    eps_floor: 0.0
+    mode: hard
+    spectral:
+      mode: none
+      rank_ratio: 0.99
+      min_dim: 8
+  ramp:
+    enabled: true
+    steps: 20
+  diagnostics:
+    effective_rank:
+      enabled: false
