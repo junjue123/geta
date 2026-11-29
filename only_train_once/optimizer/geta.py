@@ -1694,7 +1694,8 @@ class GETA(BaseHybridSparseOptimizer):
                     and str(getattr(self, "bit_cap_mode", "off")).lower() == "per_layer"):
                 # 钉在 cap 上: 位宽完全由 cap 时间表决定, 不被 GD 往下拖
                 d_quant_max = d_quant_min
-            d_quant_max = self._d_quant_helper(self.min_bit_wt, q_m_wt, t_quant_wt)
+            else:
+                d_quant_max = self._d_quant_helper(self.min_bit_wt, q_m_wt, t_quant_wt)
             if _anneal is not None and t_quant_wt is not None:
                 # 位宽逐步逼近: 相对上一期锚点, 本期最多降 bit_anneal_step bit.
                 # 原行为下 max_bit_wt 一整档下降(如 8.7->7.68)会让所有层瞬间被压穿,
@@ -1784,7 +1785,8 @@ class GETA(BaseHybridSparseOptimizer):
             if (getattr(self, "bit_cap_pin", False)
                     and str(getattr(self, "bit_cap_mode", "off")).lower() == "per_layer"):
                 d_quant_max = d_quant_min
-            d_quant_max = self._d_quant_helper(min_bit, q_m_act, t_quant_act)
+            else:
+                d_quant_max = self._d_quant_helper(min_bit, q_m_act, t_quant_act)
             params[i_d].data.clamp_(min=d_quant_min, max=d_quant_max)
 
     def partial_projected_gradient_descent_step_fix(self, param_group, bit_dict):
