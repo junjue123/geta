@@ -54,3 +54,7 @@ Thumbs.db
 
 # WorkBuddy workspace
 .workbuddy/
+# Local backups / probes
+*.bak_*
+*.bak2_*
+*.bak
