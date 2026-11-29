@@ -1,0 +1,81 @@
+# 2026-11-29 纯量化 4bit 可达性：w4a4、零剪枝、无蒸馏、4 期 QAT
+# 起点 = warmup_fp ep100 (val 0.8967)；唯一变量 = 激活量程占 absmax 的比例
+#   act_clip_ratio=0.45  (1.0 = 历史 absmax 口径; PTQ 实测 per-layer MSE 最优≈0.41)
+# 权重上限仍为 q_m(per-layer absmax), 激活上限由 clip_ratio 独立设定 —— 这就是"解耦"。
+model: resnet20
+modes: daco
+quant_mode: weight_and_activation
+epochs: 8
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 2
+init_from: outputs/warmup_fp/checkpoints/resnet20_baseline_ep100.pt
+deterministic: true
+lr: 0.01
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+dataset:
+  data_dir: datasets/cifar10
+  batch_size: 128
+  num_workers: 4
+  eval_batch_size: 256
+  normalization:
+    mean:
+    - 0.4914
+    - 0.4822
+    - 0.4465
+    std:
+    - 0.2023
+    - 0.1994
+    - 0.201
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0005
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+prototypes:
+  max_samples: 2000
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+out: outputs/quant4_cle
+ckpt_every: 1
+bn_recalib_cooldown: false
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: fixed
+logging:
+  level: debug
+compression:
+  target_group_sparsity: 0.0
+  fixed_bit_wt: 4
+  bit_reduction: 0
+  min_bit_act: 4
+  max_bit_act: 4
+  phi_b_threshold: 1.0
+  phi_a_threshold: 1.0
+  bit_schedule: auto
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+  act_clip_ratio: 0.45
+  act_bypass_layers: [conv1]
+  weight_equalize: 1.0
+distill:
+  enabled: false
+  diagnostics:
+    effective_rank:
+      enabled: false
+    probe:
+      enabled: false
+    jsonl:
+      enabled: false

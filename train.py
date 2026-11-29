@@ -256,6 +256,10 @@ PAPER_DEFAULTS = dict(
     act_clip_ratio=1.0,
     # 不量化激活的层(权重仍量化)。逐层灵敏度: conv1 单层 w4a4 掉 2.83pt, 其余 ≤0.66pt。
     act_bypass_layers=None,
+    # 跨通道均衡(CLE)强度, 0=关。把 conv 权重按输出通道缩放到同一量级, BN 的
+    # running_mean/var 同步补偿(前向等价, FP32 acc 不变)。效果: PTQ w4a4 标量 scale
+    # 0.7841 -> 0.8234, 与 per-channel scale 的 0.8248 持平 -> 不必改 GETA 参数化。
+    weight_equalize=0.0,
     t_clip=(0.1, 4.0),
 )
 
@@ -661,6 +665,43 @@ def _calibrate_act_quant(model, loader, batches=8, tag="QUANT", ratio=1.0):
         _log(tag, f"激活量程校准失败({type(e).__name__}: {e}); "
                   f"继续用权重尺度初始化, 激活会被大面积饱和")
         return {}
+
+
+def _equalize_channels(model, alpha=1.0):
+    """跨通道均衡(CLE): conv 权重按输出通道缩放 s_c, BN 的 running_mean/var 补偿 s_c/s_c²。
+
+    前向严格等价(FP32 acc 不变), 目的是让"每层一个标量量化步长"不再被少数大通道绑架。
+    只处理 conv 紧跟 BN 的对(resnet 的 conv-bn-relu 结构), shortcut 的 conv-bn 同样适用。
+    """
+    mods = list(model.named_modules())
+    done = 0
+    s_lo, s_hi = 1e9, 0.0
+    for i, (name, m) in enumerate(mods):
+        if not isinstance(m, nn.Conv2d):
+            continue
+        nxt = mods[i + 1][1] if i + 1 < len(mods) else None
+        if not isinstance(nxt, nn.BatchNorm2d):
+            continue
+        if m.weight.shape[0] != nxt.num_features:
+            continue
+        wmax = m.weight.detach().abs().amax(dim=(1, 2, 3))
+        if float(wmax.min()) <= 1e-8:
+            continue
+        target = float(wmax.mean())
+        s_vec = (target / wmax).pow(float(alpha)).view(-1)
+        m.weight.data *= s_vec.view(-1, 1, 1, 1)
+        if m.bias is not None:
+            m.bias.data *= s_vec
+        nxt.running_mean *= s_vec
+        nxt.running_var *= s_vec ** 2
+        done += 1
+        s_lo = min(s_lo, float(s_vec.min()))
+        s_hi = max(s_hi, float(s_vec.max()))
+    if done:
+        _log("QUANT", f"跨通道均衡(CLE): {done} 个 conv-bn 对, alpha={alpha:g}, "
+                      f"缩放系数 ∈ [{s_lo:.3f}, {s_hi:.3f}] (前向等价, FP32 acc 不变)")
+    else:
+        _log("QUANT", "[WARN] 跨通道均衡: 没找到 conv 紧跟 BN 的结构, 未做任何改动")
 
 
 def _apply_act_bypass(model, layers):
@@ -2059,6 +2100,12 @@ def run_experiment(args, mode):
             raise SystemExit(f"[INIT] {init_path} 权重对不上, 缺关键参数: {fatal[:6]}")
         _log("INIT", f"{mode} 只用 {init_path} 的权重起步(epoch 从 0 重数, "
                      f"调度器/优化器全新; 非续训)")
+
+    # 均衡必须在权重加载之后、转量化之前: 它改的是 conv/bn 的数值, 量化层的 q_m
+    # 初始化要读均衡后的 max|w|。
+    _eq = float(PAPER_DEFAULTS.get("weight_equalize") or 0.0)
+    if want_quant and _eq > 0:
+        _equalize_channels(model, _eq)
 
     # 续训起点已经越过本次总 epoch 时, 循环会一次都不跑, 静默存个 final 就退出。
     # 这个坑真的踩过(distill_from100 10 秒 rc=0, spars=0): 必须在这里拦。
