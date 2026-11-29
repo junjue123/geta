@@ -1,11 +1,36 @@
 import logging
 import math
 import os
+from contextlib import contextmanager
 from enum import Enum
 from typing import Callable, Tuple, Union
 
 import torch
 import torch.nn as nn
+
+
+# ---------------------------------------------------------------------------
+# 量化旁路(soft 前向)
+# ---------------------------------------------------------------------------
+# 背景: 量化层的 forward 里现算 fake-quant(weight = self.quantize_weight(self.weight)),
+# 所以 self.weight 里存的是**潜在全精度权重**。这意味着"同一份权重、只关掉量化"的
+# 前向是天然可得的 —— 这正是 MGD/S2H 要的 soft 侧: 与 hard 侧同权重、同 BN, 只差
+# 量化落差。全局默认关闭, 不改任何既有路径的行为。
+_QUANT_BYPASS = {"on": 0}
+
+
+@contextmanager
+def quant_bypass():
+    """在此上下文内, 量化层的 forward 直接用潜在权重, 跳过 fake-quant。"""
+    _QUANT_BYPASS["on"] += 1
+    try:
+        yield
+    finally:
+        _QUANT_BYPASS["on"] -= 1
+
+
+def quant_bypass_active():
+    return _QUANT_BYPASS["on"] > 0
 
 
 class NanInGradientError(Exception):
@@ -142,7 +167,9 @@ class SymQuantizerNonLinear(torch.autograd.Function):
         output = input_pow.mul_(inv_d).round_().mul_(d_safe)
         # 性能: masked_fill 原地填 0, 省掉 zeros_like 的全张量分配
         output = output.masked_fill(input_abs <= q_s, 0.0)
-        output = torch.where(input_abs >= q_m, sat_val.expand_as(output), output)
+        # 量程 q_m 理论上必须为正; 一旦被 GD 推成负值, 下面的 where 会恒真、
+        # 整层权重塌成常数。这里统一用 |q_m| 判定, 与上面的 rng 口径一致。
+        output = torch.where(input_abs >= torch.abs(q_m), sat_val.expand_as(output), output)
         # 性能: 用 sign 张量作容器原地乘, 比 torch.sign(input) * output 少一次分配。
         # 注意: 不用 torch.copysign —— 它无法导出到 ONNX opset 16, 会阻断 deployment 链路。
         output = torch.sign(input).mul_(output)
@@ -626,7 +653,7 @@ class QuantizeLinear(nn.Linear, QuantizeMixin):
         return quant_linear
 
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
-        weight = self.quantize_weight(self.weight)
+        weight = self.weight if quant_bypass_active() else self.quantize_weight(self.weight)
         if self.quant_mode == QuantizationMode.WEIGHT_AND_ACTIVATION:
             input_ = self.quantize_act(input_)
         return nn.functional.linear(input_, weight, self.bias)
@@ -706,7 +733,7 @@ class QuantizeConv2d(nn.Conv2d, QuantizeMixin):
         return quant_conv2d
 
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
-        weight = self.quantize_weight(self.weight)
+        weight = self.weight if quant_bypass_active() else self.quantize_weight(self.weight)
         if self.quant_mode == QuantizationMode.WEIGHT_AND_ACTIVATION:
             input_ = self.quantize_act(input_)
         return nn.functional.conv2d(

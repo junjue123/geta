@@ -143,6 +143,7 @@ class OTO:
         max_bit_wt=16,
         min_bit_act=2,
         max_bit_act=16,
+        bit_schedule="step",
         grad_clip_min=-1.0,
         grad_clip_max=1.0,
         verbose="False",
@@ -172,6 +173,7 @@ class OTO:
             max_bit_wt=max_bit_wt,
             min_bit_act=min_bit_act,
             max_bit_act=max_bit_act,
+            bit_schedule=bit_schedule,
         )
         return self._optimizer
 

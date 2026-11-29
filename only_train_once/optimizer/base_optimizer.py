@@ -47,15 +47,23 @@ class BaseOptimizer(Optimizer):
         版本完全一致。设环境变量 OTO_OPT_FOREACH=0 可回退到旧实现做对照。
         """
         use_foreach = os.environ.get("OTO_OPT_FOREACH", "1") != "0"
+        # 混合模式开关: 主 variant 走 sgd 时, 量化参数 (d_quant/t_quant/q_m) 仍强制走 Adam 归一化。
+        # 原因: 量化参数的梯度是对整个 tensor 求和 (量级可达 1e9), 固定步长会一步爆炸;
+        #       Adam 的 m/sqrt(v) 把这层尺度消掉, 只保留方向。OTO_QUANT_ADAM=0 可关掉做对照。
+        quant_adam = os.environ.get("OTO_QUANT_ADAM", "1") != "0"
         for group in self.param_groups:
-            is_adam = group["variant"] == "adam" or group["variant"] == "adamw"
+            variant = group["variant"]
+            group["grad_variant"] = dict()
+            if variant == "sgd" and quant_adam:
+                self._compute_grad_variant_mixed(group, use_foreach)
+                continue
+            is_adam = variant == "adam" or variant == "adamw"
             first_bias_correction = (
                 1.0 - group["first_momentum"] ** self.num_steps if is_adam else None
             )
             second_bias_correction = (
                 1.0 - group["second_momentum"] ** self.num_steps if is_adam else None
             )
-            group["grad_variant"] = dict()
             if use_foreach:
                 self._compute_grad_variant_foreach(
                     group, is_adam, first_bias_correction, second_bias_correction
@@ -64,6 +72,48 @@ class BaseOptimizer(Optimizer):
                 self._compute_grad_variant_legacy(
                     group, is_adam, first_bias_correction, second_bias_correction
                 )
+
+    @staticmethod
+    def _is_quant_param(name):
+        return ("d_quant" in name) or ("t_quant" in name) or ("q_m" in name)
+
+    def _compute_grad_variant_mixed(self, group, use_foreach):
+        """sgd 主 variant + 量化参数走 adam 的混合归一化。
+
+        只在 grad_variant 这一层分派: 量化参数写入 m/sqrt(v), 其余写入 (动量平滑后的) 原始梯度。
+        下游各 step 函数统一为 p -= lr * grad_variant, 因此无需改动。
+        """
+        q_names, q_params, w_names, w_params = [], [], [], []
+        for n, p in zip(group["p_names"], group["params"]):
+            if self._is_quant_param(n):
+                q_names.append(n)
+                q_params.append(p)
+            else:
+                w_names.append(n)
+                w_params.append(p)
+
+        fn = (self._compute_grad_variant_foreach if use_foreach
+              else self._compute_grad_variant_legacy)
+
+        if q_names:
+            # 量化参数固定用 Adam 标准动量, 与主 variant 的 --momentum 解耦
+            beta1, beta2 = 0.9, 0.999
+            bc1 = 1.0 - beta1 ** self.num_steps
+            bc2 = 1.0 - beta2 ** self.num_steps
+            sub = dict(group)
+            sub["p_names"] = q_names
+            sub["params"] = q_params
+            sub["first_momentum"] = beta1
+            sub["second_momentum"] = beta2
+            sub["grad_variant"] = group["grad_variant"]
+            fn(sub, True, bc1, bc2)
+
+        if w_names:
+            sub = dict(group)
+            sub["p_names"] = w_names
+            sub["params"] = w_params
+            sub["grad_variant"] = group["grad_variant"]
+            fn(sub, False, None, None)
 
     def _compute_grad_variant_legacy(
         self, group, is_adam, first_bias_correction, second_bias_correction

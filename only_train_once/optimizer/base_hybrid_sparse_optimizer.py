@@ -16,6 +16,9 @@ from .base_optimizer import BaseOptimizer
 from .hyperparameter import DEFAULT_OPT_PARAMS, SUPPORT_GRADIENT_ESTIMATES
 from .importance_score import calculate_importance_score, adjust_importance_criteria
 
+# 日志开关: 关闭时在拼接/统计之前就跳过, 而不是靠 handler 层过滤
+from only_train_once.utils.log_switches import on as _log_on
+
 
 class SparseOptimizerMetrics:
     num_groups = 0
@@ -198,24 +201,82 @@ class BaseHybridSparseOptimizer(BaseOptimizer):
                         history_window=getattr(self, "_mcss_history_window", 5),
                         smooth_factor=smooth,
                     )
+                    # MCSS 生效性观测: adjust 内部 logger 是 DACO.importance_score,
+                    # 没有 handler, 日志不落盘 -> 这里补一条确认它真的改了分数。
+                    # 分档: debug 逐 group 明细; info 每 step 汇总一条(见循环后)。
+                    _dbg = _log_on("mcss", "debug")
+                    _k = list(group["importance_scores"].keys()) if _dbg else []
+                    if _k:
+                        _m = group["importance_scores"][_k[0]]
+                        _mm = float(_m.float().mean().item()) if hasattr(_m, "float") else float(_m)
+                        self.logger.info(
+                            f"[DACO][MCSS] step={self.num_steps} smooth={smooth} "
+                            f"W={getattr(self, '_mcss_history_window', 5)} "
+                            f"n_crit={len(_k)} adj_mean={_mm:.4e}"
+                        )
+                    elif _log_on("mcss"):
+                        _k2 = list(group["importance_scores"].keys())
+                        if _k2:
+                            _m2 = group["importance_scores"][_k2[0]]
+                            _mm2 = (float(_m2.float().mean().item())
+                                    if hasattr(_m2, "float") else float(_m2))
+                            _acc = getattr(self, "_mcss_acc", None)
+                            if _acc is None or _acc[0] != self.num_steps:
+                                _acc = (self.num_steps, [])
+                                self._mcss_acc = _acc
+                            _acc[1].append(_mm2)
+
+        # MCSS info 档: 每个 step 汇总一条(debug 档已逐 group 打过, 不重复)
+        if _log_on("mcss") and not _log_on("mcss", "debug"):
+            _acc = getattr(self, "_mcss_acc", None)
+            if _acc and _acc[0] == self.num_steps and _acc[1]:
+                _a = _acc[1]
+                self.logger.info(
+                    f"[DACO][MCSS] step={self.num_steps} "
+                    f"smooth={getattr(self, '_mcss_smooth_factor', 0)} "
+                    f"W={getattr(self, '_mcss_history_window', 5)} "
+                    f"groups={len(_a)} adj_mean={sum(_a) / len(_a):.4e} "
+                    f"adj_min={min(_a):.4e} adj_max={max(_a):.4e}"
+                )
+                self._mcss_acc = (_acc[0], [])
 
         # Normalize importance_score
-        # Calculate normalization_denoms
+        #   global (默认, 原版口径): 全模型所有层共用一个 Frobenius 范数。
+        #   layer : 每层各自归一。目的见 docs/METHOD_CHANGES_SCORE_KL.md——
+        #           全局范数下"某层分数整体偏小"会让该层所有组在全局 top-K 里垫底,
+        #           表现为层内剪枝比例 12%~59% 的悬殊差异, 而该差异来自分数幅度
+        #           (受参数量/初始化影响), 与"冗余度"无关。
+        _norm_mode = str(getattr(self, "score_norm", "global") or "global").lower()
         normalization_denoms = dict.fromkeys(
             self.importance_score_criteria.keys(), self.safe_guard
         )
-        for group in self.param_groups:
-            if group["is_prunable"] and not group["is_auxiliary"]:
-                for proxy_name in self.importance_score_criteria:
-                    if not proxy_name in group["importance_scores"]:
-                        continue
-                    normalization_denoms[proxy_name] += torch.sum(
-                        group["importance_scores"][proxy_name] ** 2, dim=0
-                    ).item()
-        for proxy_name in normalization_denoms:
-            normalization_denoms[proxy_name] = (
-                np.sqrt(normalization_denoms[proxy_name]) + self.safe_guard
-            )
+        _layer_denoms = {}   # id(group) -> {proxy: denom}; 不写进 group, 避免污染 state_dict
+        if _norm_mode == "layer":
+            for group in self.param_groups:
+                if group["is_prunable"] and not group["is_auxiliary"]:
+                    _d = dict.fromkeys(self.importance_score_criteria.keys(), self.safe_guard)
+                    for proxy_name in self.importance_score_criteria:
+                        if not proxy_name in group["importance_scores"]:
+                            continue
+                        _d[proxy_name] += torch.sum(
+                            group["importance_scores"][proxy_name] ** 2, dim=0
+                        ).item()
+                    _layer_denoms[id(group)] = {
+                        k: float(np.sqrt(v) + self.safe_guard) for k, v in _d.items()
+                    }
+        else:
+            for group in self.param_groups:
+                if group["is_prunable"] and not group["is_auxiliary"]:
+                    for proxy_name in self.importance_score_criteria:
+                        if not proxy_name in group["importance_scores"]:
+                            continue
+                        normalization_denoms[proxy_name] += torch.sum(
+                            group["importance_scores"][proxy_name] ** 2, dim=0
+                        ).item()
+            for proxy_name in normalization_denoms:
+                normalization_denoms[proxy_name] = (
+                    float(np.sqrt(normalization_denoms[proxy_name])) + self.safe_guard
+                )
 
         global_start_idx = 0
         for group in self.param_groups:
@@ -224,9 +285,11 @@ class BaseHybridSparseOptimizer(BaseOptimizer):
                 for proxy_name in self.importance_score_criteria:
                     if not proxy_name in group["importance_scores"]:
                         continue
+                    _den = (normalization_denoms[proxy_name]
+                            if _norm_mode != "layer"
+                            else _layer_denoms[id(group)][proxy_name])
                     group["importance_scores"][proxy_name].mul_(
-                        self.importance_score_criteria[proxy_name]
-                        / normalization_denoms[proxy_name]
+                        self.importance_score_criteria[proxy_name] / _den
                     )
                     if group["importance_scores"]["overall"] is None:
                         group["importance_scores"]["overall"] = group[
