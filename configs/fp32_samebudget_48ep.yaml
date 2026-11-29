@@ -1,3 +1,6 @@
+# 注意(08:05 更正): 本配置 modes=baseline 但仍会转量化(weight_and_activation)，
+#   实际语义 = 4bit(W+A, 三处激活 8bit) + 纯 SGD，无 DACO 机制。 plateau 0.8840。
+#   真正 FP32 同预算分母见 fp32_samebudget_none48.yaml (quant_mode: none)。
 # 2026-11-30 07:12  同预算分母：FP32 训练 48 期（与 4bit@48 的 0.8884 同 epoch 数）
 #   起点同样 init_from warmup_fp ep100，只换 modes 与期数
 modes: baseline

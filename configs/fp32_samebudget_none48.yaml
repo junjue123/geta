@@ -1,0 +1,95 @@
+# 注意(08:05 更正): 本配置 modes=baseline 但仍会转量化(weight_and_activation)，
+#   实际语义 = 4bit(W+A, 三处激活 8bit) + 纯 SGD，无 DACO 机制。 plateau 0.8840。
+#   真正 FP32 同预算分母见 fp32_samebudget_none48.yaml (quant_mode: none)。
+# 2026-11-30 07:12  同预算分母：FP32 训练 48 期（与 4bit@48 的 0.8884 同 epoch 数）
+#   起点同样 init_from warmup_fp ep100，只换 modes 与期数
+modes: baseline
+quant_mode: none
+epochs: 48
+cooldown_epochs: 0
+warmup_epochs: 0
+seed: 2
+init_from: outputs/warmup_fp/checkpoints/resnet20_baseline_ep100.pt
+deterministic: true
+lr: 0.01
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+dataset:
+  data_dir: datasets/cifar10
+  batch_size: 128
+  num_workers: 4
+  eval_batch_size: 256
+  normalization:
+    mean:
+    - 0.4914
+    - 0.4822
+    - 0.4465
+    std:
+    - 0.2023
+    - 0.1994
+    - 0.201
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0005
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+prototypes:
+  max_samples: 2000
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+  log:
+    qparam: info
+    bitdist: debug
+out: outputs/fp32_samebudget_none48
+ckpt_every: 1
+bn_recalib_cooldown: false
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: fixed
+logging:
+  level: debug
+compression:
+  target_group_sparsity: 0.0
+  min_bit_wt: 2
+  max_bit_wt: 8
+  bit_cap_mode: per_layer
+  bit_cap_default: 4
+  bit_cap_map: {}
+  bit_cap_drop_threshold: 2
+  bit_cap_step: 0
+  bit_cap_floor: 2
+  bit_reduction: 0
+  min_bit_act: 4
+  max_bit_act: 8
+  # 三个 stage 首 conv 的激活侧放开到 8bit, 权重全 4bit
+  bit_cap_map_act:
+    conv1: 8
+    layer2.0.conv1: 8
+    layer3.0.conv1: 8
+  phi_b_threshold: 1.0
+  phi_a_threshold: 1.0
+  bit_schedule: auto
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+  act_clip_ratio: 0.45
+  weight_equalize: 1.0
+distill:
+  enabled: false
+  diagnostics:
+    effective_rank:
+      enabled: false
+    probe:
+      enabled: false
+    jsonl:
+      enabled: false
