@@ -250,6 +250,12 @@ PAPER_DEFAULTS = dict(
     # none=原行为 | positive=q_m>=0 且 t 限幅 | scale=再贴 ratio*max|w| 下界
     qm_guard="positive",
     qm_scale_ratio=0.5,
+    # 激活量程占 absmax 的比例 (2026-11-29): 4bit 下 absmax 被长尾撑大,
+    # 实测 per-layer MSE 最优 ≈0.41*absmax; 权重仍按 per-channel absmax 不裁。
+    # 1.0 = 历史行为。该 ratio 只作用于激活, 不改权重上限。
+    act_clip_ratio=1.0,
+    # 不量化激活的层(权重仍量化)。逐层灵敏度: conv1 单层 w4a4 掉 2.83pt, 其余 ≤0.66pt。
+    act_bypass_layers=None,
     t_clip=(0.1, 4.0),
 )
 
@@ -631,7 +637,7 @@ def build_model(model_name, device, quant_mode="weight_and_activation",
 # 优化器构建
 # ===========================================================================
 
-def _calibrate_act_quant(model, loader, batches=8, tag="QUANT"):
+def _calibrate_act_quant(model, loader, batches=8, tag="QUANT", ratio=1.0):
     """按真实前向重设激活量程。
 
     initialize_quant_layer 只有权重信息, quant_mode=W+A 时把"权重的 max"当激活量程,
@@ -641,10 +647,12 @@ def _calibrate_act_quant(model, loader, batches=8, tag="QUANT"):
     """
     try:
         from only_train_once.quantization.quant_model import calibrate_activation_quant
-        r = calibrate_activation_quant(model, loader, num_batches=int(batches), num_bits=16)
+        r = calibrate_activation_quant(model, loader, num_batches=int(batches),
+                                       num_bits=16, clip_ratio=float(ratio))
         if r:
             v = sorted(r.values(), key=lambda d: d["act_absmax"])
-            _log(tag, f"激活量程校准: {len(r)} 层, act_absmax ∈ [{v[0]['act_absmax']:.4f}, "
+            _log(tag, f"激活量程校准(clip_ratio={ratio:g}): {len(r)} 层, "
+                      f"act_absmax ∈ [{v[0]['act_absmax']:.4f}, "
                       f"{v[-1]['act_absmax']:.4f}]")
         else:
             _log(tag, "激活量程校准: 没有采到激活幅度(量程仍为权重尺度)")
@@ -653,6 +661,22 @@ def _calibrate_act_quant(model, loader, batches=8, tag="QUANT"):
         _log(tag, f"激活量程校准失败({type(e).__name__}: {e}); "
                   f"继续用权重尺度初始化, 激活会被大面积饱和")
         return {}
+
+
+def _apply_act_bypass(model, layers):
+    """把 layers 里列出的层标成"跳过激活量化"(权重照常量化)。"""
+    if not layers:
+        return
+    ls = set(layers)
+    hit = 0
+    for name, m in model.named_modules():
+        if hasattr(m, "act_bypass"):
+            m.act_bypass = name in ls
+            hit += 1
+            if m.act_bypass:
+                _log("QUANT", f"激活量化例外: {name}")
+    _log("QUANT", f"激活量化例外层 {sorted(ls)} -> 命中 {hit} 个量化层, "
+                  f"其中 {sum(1 for n, m in model.named_modules() if getattr(m, 'act_bypass', False))} 层生效")
 
 
 def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
@@ -1879,9 +1903,12 @@ def run_experiment(args, mode):
                                quantize=(want_quant and not defer_quant),
                                num_classes=args.num_classes,
                                img_size=args.img_size)
+    if want_quant and not defer_quant:
+        _apply_act_bypass(model, PAPER_DEFAULTS.get("act_bypass_layers"))
     if want_quant and not defer_quant and args.quant_mode != "weight_only":
         _calibrate_act_quant(model, trainloader,
-                             batches=getattr(args, "quant_calib_batches", 8))
+                             batches=getattr(args, "quant_calib_batches", 8),
+                             ratio=PAPER_DEFAULTS.get("act_clip_ratio", 1.0))
     log_dir = os.path.join(args.out, "logs", mode)
     oto, opt = build_optimizer(model, dummy, device, mode, args.epochs, log_dir,
                                variant=args.variant, lr=args.lr, first_momentum=args.momentum,
@@ -2087,8 +2114,10 @@ def run_experiment(args, mode):
                                    else QuantizationMode.WEIGHT_AND_ACTIVATION),
                 calib_loader=_calib,
                 calib_batches=int(getattr(args, "quant_calib_batches", 8))
-                if _calib is not None else 0)
+                if _calib is not None else 0,
+                act_clip_ratio=PAPER_DEFAULTS.get("act_clip_ratio", 1.0))
             model = model.to(device)
+            _apply_act_bypass(model, PAPER_DEFAULTS.get("act_bypass_layers"))
             model.train(was_training)
             oto, opt = build_optimizer(model, dummy, device, mode, joint, log_dir,
                                        variant=args.variant, lr=args.lr, first_momentum=args.momentum,

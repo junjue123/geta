@@ -35,6 +35,7 @@ def calibrate_activation_quant(
     num_batches: int = 8,
     num_bits: int = 16,
     logger=None,
+    clip_ratio: float = 1.0,
 ) -> Dict[str, Dict[str, float]]:
     """用真实前向重设激活量程(q_m_act / d_quant_act)。
 
@@ -47,6 +48,9 @@ def calibrate_activation_quant(
         data_iter: 产出 (x, y) 或 x 的可迭代对象(张量在内部搬到模型所在设备)
         num_batches: 校准用几个 batch
         num_bits: 激活量化位宽(要与转换时的 num_bits 一致)
+        clip_ratio: 激活量程 = clip_ratio * 观测 absmax。4bit 下 absmax 会被长尾撑大
+            (实测 per-layer MSE 最优只有 0.41*absmax), 权重与激活的上限口径应当
+            各自独立 —— 权重走 per-channel absmax, 激活走这个 ratio。1.0 = 旧行为。
         logger: 可选 logging.Logger
 
     Returns:
@@ -100,12 +104,13 @@ def calibrate_activation_quant(
     denom = float(2 ** (num_bits - 1) - 1)
     out = {}
     for name, m in layers:
-        qmax = ranges.get(name, 0.0)
+        qmax = ranges.get(name, 0.0) * float(clip_ratio)
         if qmax <= 0.0:
             continue
         m.q_m_act.data.fill_(qmax)
         m.d_quant_act.data.fill_(qmax / denom)
-        out[name] = {"act_absmax": qmax, "q_m_act": qmax, "d_quant_act": qmax / denom}
+        out[name] = {"act_absmax": ranges.get(name, 0.0), "q_m_act": qmax,
+                     "d_quant_act": qmax / denom, "clip_ratio": float(clip_ratio)}
 
     if logger is not None:
         if out:
@@ -130,6 +135,7 @@ def model_to_quantize_model(
     quant_mode: Union[QuantizationMode, str] = QuantizationMode.WEIGHT_ONLY,
     calib_loader=None,
     calib_batches: int = 8,
+    act_clip_ratio: float = 1.0,
 ) -> nn.Module:
     """Convert model layers to quantized versions.
 
@@ -193,7 +199,8 @@ def model_to_quantize_model(
     if quant_mode == QuantizationMode.WEIGHT_AND_ACTIVATION:
         if calib_loader is not None:
             calibrate_activation_quant(model, calib_loader, num_batches=calib_batches,
-                                       num_bits=num_bits, logger=logger)
+                                       num_bits=num_bits, logger=logger,
+                                       clip_ratio=act_clip_ratio)
         else:
             logger.warning(
                 "激活量化未校准: q_m_act 仍是按权重 max 初始化的, 激活会被大面积饱和 "

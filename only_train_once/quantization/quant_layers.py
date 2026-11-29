@@ -470,6 +470,9 @@ class QuantizeMixin:
 
         self.quant_type = quant_type
         self.quant_mode = quant_mode
+        # 2026-11-29: 该层是否跳过激活量化(权重照常量化)。首层 conv1 的输入是原始图像,
+        # 4bit 下只有 7 个正级, 单层就掉 2.8pt; 其余层单层 ≤0.66pt -> 只在首层开例外。
+        self.act_bypass = False
         self.weight_clip_val = weight_clip_val
         self.act_clip_val = act_clip_val
         # 性能: clip_val 与零在训练全程恒定, 原来每次 forward 都 torch.tensor(...)
@@ -487,10 +490,21 @@ class QuantizeMixin:
         )
         self.register_buffer("_q_s_zero", torch.zeros((), dtype=torch.float32), persistent=False)
 
+    def _clip_pair(self, qm: torch.Tensor) -> torch.Tensor:
+        """由量程 q_m 派生 backward 的梯度掩码区间 [-|q_m|, |q_m|]。
+
+        2026-11-29: 原先用常量 buffer (-2,2)。该区间与 q_m 脱钩 —— 激活(ReLU 后)
+        的 absmax 实测 4.3~18.4, |x|>2 的元素占 7.8%(最差层 27%), 这些元素的
+        梯度在 backward 被直接置零, 等于"上限值把可学区域裁掉了"。
+        改成跟随 q_m 后, 梯度掩码边界 = 量化饱和边界, 两者语义一致。
+        qm 是 0-dim/1-element 的 GPU 张量, 这里只做两个标量级 kernel, 无 H2D。
+        """
+        a = torch.abs(qm.reshape(-1)[0])
+        return torch.stack((torch.neg(a), a)).to(dtype=torch.float32)
+
     def quantize_weight(self, weight: torch.tensor) -> torch.Tensor:
         """Quantize the weight tensor."""
-        # 性能: 复用 buffer, 不再每层每步 torch.tensor(...) 做 H2D 拷贝
-        weight_clip_val = self._weight_clip_t
+        weight_clip_val = self._clip_pair(self.q_m_wt)
         q_s = self._q_s_zero
         quantizer = _get_quantizer(self.quant_type)
         if self.quant_type == QuantizationType.SYMMETRIC_LINEAR:
@@ -516,9 +530,10 @@ class QuantizeMixin:
         """Quantize the activation tensor."""
         if self.quant_mode != QuantizationMode.WEIGHT_AND_ACTIVATION:
             return activation
+        if getattr(self, "act_bypass", False):
+            return activation
 
-        # 性能: 复用 buffer, 不再每层每步 torch.tensor(...) 做 H2D 拷贝
-        activation_clip_val = self._act_clip_t
+        activation_clip_val = self._clip_pair(self.q_m_act)
         q_s = self._q_s_zero
         quantizer = _get_quantizer(self.quant_type)
 
