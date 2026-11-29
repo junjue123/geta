@@ -964,6 +964,23 @@ def refresh_bit_layers(opt):
         except (KeyError, TypeError, ValueError):
             continue
     opt.bit_layers = bit_layers
+    # 2026-11-29 逐层/逐侧位宽落盘: 只在 bitdist 开关打开时输出。
+    # 动机: 之前只有 [BITDIST] 的 avg/min/max, 从均值反推"cap 抬到 16 到底抬没抬"
+    # 会出错(4.18 既可解释成 conv1=8, 也可能被误读成 16)。这里直接把每层
+    # weight/act 各自的位宽打出来, 权重侧与激活侧分开看。
+    try:
+        from only_train_once.utils.log_switches import on as _on_bitper
+        if _on_bitper("bitdist") and bit_layers:
+            _segs = []
+            for _k, _v in bit_layers.items():
+                if not isinstance(_v, dict):
+                    continue
+                _segs.append("%s %.0f/%.0f" % (
+                    _k, _v.get("weight") or 0, _v.get("activation") or 0))
+            print("[BITPER] period=%s %s" % (
+                getattr(opt, "curr_pruning_period", -1), " | ".join(_segs)), flush=True)
+    except Exception:
+        pass
     if hasattr(opt, "update_bit_caps"):
         opt.update_bit_caps(bit_layers)
     return bit_layers

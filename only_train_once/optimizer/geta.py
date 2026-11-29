@@ -1151,6 +1151,12 @@ class GETA(BaseHybridSparseOptimizer):
         if every > 0 and step is not None and (step % every) != 0:
             _buf["rs"] = []
             return
+        # 2026-11-29 收口: 纯量化臂(target_group_sparsity=0 且一组都没剪)里 gamma
+        # 没有任何动力学, 这行只是每 300 步的日志噪音。剪枝真的在跑时才输出。
+        if not getattr(self, "pruned_group_idxes", None) and \
+                float(getattr(self, "target_group_sparsity", 0.0) or 0.0) <= 0.0:
+            _buf["rs"] = []
+            return
         _rs = sorted(_buf["rs"])
         self.logger.info(
             f"[DACO][GAMMA] step={step} t={_buf['t']} gamma={self.gamma:.4e} "
