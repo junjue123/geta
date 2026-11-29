@@ -265,7 +265,11 @@ DISTILL_DEFAULTS = {
                 "mask_mode": "random",
                 # domain=alive: 只在存活通道域内遮挡并计算损失(教师同域置零),
                 # 被剪死通道不再成为重建目标; full=历史全图口径。
-                "domain": "full"},
+                "domain": "full",
+                # dead_weight(仅 domain=alive 生效): >0 时死通道不整列排除, 而是只按
+                # 这个权重保留监督(教师目标不置零)。0=历史硬掩码。用于把"排除死通道"
+                # 这个想法与"硬排除"这个操作分开; 13 期实测硬掩码在 0.625 判负 17.3pt。
+                "dead_weight": 0.0},
         # RKD: 只约束样本间距离结构，不要求通道一一对应。
         "rkd": {"distance": "l2"},
         # 按压缩进度缩放特征项（progressive 的首个近似；逐 block 版本另做）。

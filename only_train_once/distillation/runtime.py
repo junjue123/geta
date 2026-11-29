@@ -1772,17 +1772,29 @@ class DistillRuntime:
                 mask = alive * (torch.rand_like(fs) >= ratio).float()
             else:
                 mask = (torch.rand_like(fs) >= ratio).float()
-        # domain=alive: 教师侧同域置零, 死通道不再是重建目标; 分母取存活元素数
-        ft_d = ft * alive if (alive is not None and tc == c) else ft
+        # domain=alive: 教师侧同域置零, 死通道不再是重建目标; 分母取存活元素数。
+        # dead_weight>0(软权重): 死通道不整列排除, 只给 dead_weight 的监督权重且教师目标
+        # 保持原值(不置零), 用来把"排除死通道"这个想法本身与"硬排除"这个操作分开。
+        _dw = float(cfg.get("dead_weight", 0.0) or 0.0)
+        if alive is not None and tc == c:
+            if _dw > 0:
+                _w = alive + _dw * (1.0 - alive)
+                ft_d = ft
+            else:
+                _w = alive
+                ft_d = ft * alive
+        else:
+            _w = None
+            ft_d = ft
         # 分母必须带 batch 维: 分子是 ((rec-ft_d)**2 * alive).sum() (对 B*C*H*W 求和),
         # 只除 alive*H*W 会恰好把该项放大 B 倍(B=128 时 feat_layer2 0.2732->34.9701,
         # 与 full 逐位吻合, feat_scale 0.0625->0.0005)。梯度上 scale=tr*ce/raw 能把 B
         # 抵消, 但 raw/per-tap 读数与 scale_guard、tap_norm 的阈值都按 full 的全维均值口径
         # 标定, 跨 tap 的 EMA 与 ref_floor 会因此失配, 故按 B*alive*H*W 归一。
-        _den = (float(fs.shape[0]) * float(alive.sum())
+        _den = (float(fs.shape[0]) * float(_w.sum())
                 * float(fs.shape[-2] * fs.shape[-1])
-                if (alive is not None and tc == c) else 0.0)
-        alive_t = alive if _den > 0 else None
+                if _w is not None else 0.0)
+        alive_t = _w if _den > 0 else None
         # 先只更新 generator（学生特征 detach），再把 generator 放回学生图里，
         # 避免同一次 backward 同时累计学生和 generator 的梯度。
         s_det = fs.detach() * mask
