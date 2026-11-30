@@ -329,7 +329,15 @@ DISTILL_DEFAULTS = {
                        # track: epoch(默认, 期内冻结锚点) / step(期内也跟 want)。
                        #   实现见 runtime._feature_loss_v2 1617-1640; 此前未登记进 defaults,
                        #   任何 yaml 写 track 都会被 strict 校验判未知键而解析失败(死键)。
-                       "track": "epoch"},
+                       "track": "epoch",
+                       # 防爆/防塌保护(runtime._feature_loss_v2 1575-1609): 原始量级跌破
+                       #   collapse_ratio*EMA 或超出 explode_ratio*EMA 时跳过该步; 连续
+                       #   explode_recover_steps 步异常则重置 EMA 接受新稳态。之前三键未登记,
+                       #   任何 yaml 写它们都会被 strict 校验判未知键 -> 解析失败, 保护无法启用
+                       #   (track=step 的 ep13 崩塌即因此静默发生)。0 = 关闭, 行为与旧版一致。
+                       "collapse_ratio": 0.0,
+                       "explode_ratio": 0.0,
+                       "explode_recover_steps": 0},
     },
 
     # ---------------- 参数层 ----------------
