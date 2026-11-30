@@ -890,16 +890,17 @@ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
         fixed_bit = int(fixed_bit)
         if not (2 <= fixed_bit <= 16):
             raise ValueError(f"compression.fixed_bit_wt 必须在 [2,16], got {fixed_bit}")
-        # 2026-11-30 审计(2.1): per_layer 车道会用自己的 cap(default/map) 再钳一次,
-        # 实测 fixed=8 + bit_cap_default=4 时权重实际是 4bit —— 两个"钉死"机制打架,
-        # 日志还说配置写的是 8。这种组合只能报错, 不能让它静默选一个。
-        _pm_this = str((cfg.get("compression") or {}).get("bit_cap_mode", "off")
-                       or "off").lower()
+        # 2026-11-30 审计(3.x)：原先这里读 `cfg`/`p`，但 build_optimizer 里两者都不存在
+        # —— 只要配置写了 compression.fixed_bit_wt 就直接 UnboundLocalError 秒退
+        # （真复现：tmp_decay_probe.yaml）。位宽车道开关已由 _apply_config 注入
+        # PAPER_DEFAULTS，冲突直接抛 ValueError。
+        _pm_this = str(PAPER_DEFAULTS.get("bit_cap_mode", "off") or "off").lower()
         if _pm_this == "per_layer":
-            p.error("compression.fixed_bit_wt=%d 与 bit_cap_mode=per_layer 冲突: "
-                    "逐层车道会把位宽再钳到 bit_cap_default/bit_cap_map, "
-                    "实际不等于 %d bit。二选一: 要么删 fixed_bit_wt 用车道, "
-                    "要么 bit_cap_mode=off 用全局固定。" % (fixed_bit, fixed_bit))
+            raise ValueError(
+                "compression.fixed_bit_wt=%d 与 bit_cap_mode=per_layer 冲突: "
+                "逐层车道会把位宽再钳到 bit_cap_default/bit_cap_map, "
+                "实际不等于 %d bit。二选一: 要么删 fixed_bit_wt 用车道, "
+                "要么 bit_cap_mode=off 用全局固定。" % (fixed_bit, fixed_bit))
         PAPER_DEFAULTS["min_bit_wt"] = fixed_bit
         PAPER_DEFAULTS["max_bit_wt"] = fixed_bit
         PAPER_DEFAULTS["bit_reduction"] = 0
