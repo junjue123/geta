@@ -875,14 +875,12 @@ class DistillRuntime:
                 _ls = F.log_softmax(out_s / _kl_T, dim=1).detach()
                 kls.append(((_lt.exp() * (_lt - _ls)).sum(1) * (_kl_T * _kl_T)).detach())
 
-        C = torch.stack(corr, dim=1)                        # [B, G] 判对 0/1
-        # correctness 路形态: binary 用 C(0/1), margin 用 tanh(margin/T) ∈ [-1,1]。
-        # 两者都 detach; margin 保留"对/错"的方向(符号)又给出呈连续的分辨率。
-        _cmode = str(rw.get("correctness_mode", "binary"))
-        if _cmode == "margin":
-            C_sig = torch.tanh(torch.stack(marg, dim=1) / float(rw.get("margin_temp", 1.0)))
-        else:
-            C_sig = C
+        C = torch.stack(corr, dim=1)                        # [B, G] 判对 0/1, 只作诊断统计
+        # correctness 路: tanh(margin/T) ∈ [-1,1], 既保留"对/错"方向又给出连续分辨率。
+        # binary(1[pred==y]) 已移除(2026-11-30): 只开 correctness 一路时 relu(adv)=(1-p)·C,
+        # 同组所有判对视图权重完全相同, 优势等价等权。
+        _cmode = "margin"
+        C_sig = torch.tanh(torch.stack(marg, dim=1) / float(rw.get("margin_temp", 1.0)))
         T = torch.stack(t_ag, dim=1) if t_ag else None       # 与教师影子一致
         K = torch.stack(k_ag, dim=1) if k_ag else None       # 与干净视图一致
         KLm = torch.stack(kls, dim=1) if kls else None       # 逐视图与教师的 KL(越小越像)
@@ -964,16 +962,6 @@ class DistillRuntime:
         if adv_mode == "positive":
             # §23 的最终形式: 只对正优势项加权, 等价于 -\frac1{|P|}\sum (A_i)_+\log p
             w = F.relu(adv)
-            # 4.3 审计: correctness_mode=binary 且只有 correctness 一路时,
-            # relu(adv) 对同组所有"判对"视图的权重恒等于 (1-组内均值),
-            # 优势只剩"对/错"两档, 等于等权 -> 与"哪支教师更自信"无关。
-            # 只提示不改行为(历史 margin 臂逐位不变); 要分辨率请显式设 margin。
-            if (_cmode == "binary" and not decouple
-                    and T is None and K is None and KLm is None):
-                self._warn_once("binary_adv_equal",
-                                "reward.correctness_mode=binary 且只有 correctness 一路: "
-                                "relu(adv) 对同组所有判对视图等权, 优势等价等权; "
-                                "需要细粒度请设 correctness_mode: margin")
         else:
             w = adv
         denom = torch.clamp((w > 0).sum(), min=1) if adv_mode == "positive" \

@@ -139,11 +139,12 @@ DISTILL_DEFAULTS = {
             "consistency_mode": "plain",  # plain(只要与干净视图同判) | conjunctive(M2: 同判 ∧ 两边都判对)
             "teacher_agreement_mode": "plain",  # T 路的合取门: plain(与教师影子同判即得分) | conjunctive(同判 ∧ 双方都判对)
             "mode": "binary",            # binary(0/1 求和) | ranked(E3: 组内名次 rank/(G-1))
-            # correctness 那一路用什么形态: binary(1[pred==y]) | margin(正确类 logit -
-            # 组内其它类最大 logit, tanh 压到 [-1,1])。margin 是连续量, 组内几乎不会
-            # 全相等 -> 同时满足"组内有差异"与"方向与正确性单调"这两个约束
-            # (二值只满足后者, ranked 只满足前者)。默认 binary, 不改现有行为。
-            "correctness_mode": "binary",
+            # correctness 那一路的形态, 只剩 margin(正确类 logit 与组内次大 logit 之差,
+            # tanh 压到 [-1,1])。binary(1[pred==y]) 已移除: 只开 correctness 一路时
+            # relu(adv) = (1-p)·C, 同组所有判对视图权重完全相同(等权退化, 与教师自信
+            # 无关), 2026-11-30 审计后删掉。margin 是连续量, 组内几乎不会全相等,
+            # 同时满足"组内有差异"与"方向与正确性单调"。
+            "correctness_mode": "margin",
             "margin_temp": 1.0,          # margin 的 tanh 温度: 越大越陡, 1.0 约等于把
                                          # |margin|>3 的样本饱和到 ±1
             # KL 当 reward(与 soft_distill 的"KL 当 loss"是两件事):
@@ -421,7 +422,8 @@ ENUMS = {
     "decision.group_mode": ["augment", "teacher"],
     "decision.soft_distill.teacher": ["self", "hist"],
     "decision.reward.mode": ["binary", "ranked"],
-    "decision.reward.correctness_mode": ["binary", "margin"],
+    # binary 已移除(等权退化): 写 binary 会直接报不合法, 不再静默等价
+    "decision.reward.correctness_mode": ["margin"],
     "decision.reward.consistency_mode": ["plain", "conjunctive"],
     "decision.reward.teacher_agreement_mode": ["plain", "conjunctive"],
     "decision.gate.mode": ["hard", "cosine"],
@@ -807,7 +809,7 @@ def summary_lines(cfg):
         else:
             lines.append(
                 f"  决策: G={d['group_size']} severity={d['severity']} "
-                f"reward=(1:{_onoff(r['correctness'])}/{r.get('correctness_mode','binary')}, "
+                f"reward=(1:{_onoff(r['correctness'])}/{r.get('correctness_mode','margin')}, "
                 f"T:{r['teacher_agreement']}, "
                 f"C:{r['clean_consistency']}) "
                 f"KL:{r.get('teacher_kl', 0.0)}/T{r.get('kl_temp', 2.0)} "
