@@ -3121,6 +3121,17 @@ def _apply_config(p):
     if comp_unknown:
         _log("CONFIG", f"[WARN] compression 块有未识别的键, 已忽略: {sorted(comp_unknown)}")
 
+    # 严格模式(可选): 未知键从"WARN 后静默忽略"升级成硬错。
+    # 背景: quant4_actfreeze_c1w8a8 的 compression.qm_act_mode 全仓无引用,
+    # 冻结从未生效, 但结论是按"生效过"用的 —— 这类静默无效必须能被一条命令拦住。
+    _strict = ("--strict-config" in sys.argv[1:]
+               or bool((cfg.get("debug") or {}).get("strict_config")))
+    if _strict:
+        _bad = list(unknown) + [("compression." + k) for k in comp_unknown]
+        if _bad:
+            p.error("%s 严格模式: %s 这些键写了不会生效(未知键), 请删掉或补进白名单"
+                    % (cfg_path, _bad))
+
     # 固定位宽要在落盘 run_config.yaml 之前生效, 否则快照里会留下
     # max_bit_wt=16 与 fixed_bit_wt=8 并存的矛盾配置。
     fixed_bit = PAPER_DEFAULTS.get("fixed_bit_wt")
@@ -3337,6 +3348,8 @@ def main():
                    help="从 {out}/checkpoints/{model}_{mode}_latest.pt 断点续训")
     p.add_argument("--overwrite", action="store_true",
                    help="允许向已含 epoch 快照的 out 目录继续写(默认拒绝, 防两个实验互相覆盖)")
+    p.add_argument("--strict-config", action="store_true", dest="strict_config",
+                   help="配置里的未知键直接报错(默认只 WARN 后忽略): 键写了不生效时立刻停下")
     p.add_argument("--resume-from", default=None, dest="resume_from",
                    metavar="PATH",
                    help="从指定 ckpt 续训(优先于 --resume), 例如 warmup 结束的 "
