@@ -2702,6 +2702,21 @@ _YAML_TO_ARG = {
     "bn_recalib_cooldown": "bn_recalib_cooldown",
     # P2 分叉: 续训时替换学习率起点(同一个 ckpt 换 lr 走完剩余期), 见 _resume_from 之后
     "lr_override_on_resume": "lr_override_on_resume",
+    # 2026-11-30 审计补齐: 这些开关原来只能命令行传, 于是"配置文件不完整"——
+    # 同一份 yaml 少传一个 flag 就是另一支实验(例如 --no-bn-recalib / --bn-eval-dual)。
+    "no_bn_recalib": "no_bn_recalib",
+    "bn_immediate_recalib": "bn_immediate_recalib",
+    "bn_recalib_bs": "bn_recalib_bs",
+    "bn_eval_dual": "bn_eval_dual",
+    "bn_eval_dual_batches": "bn_eval_dual_batches",
+    "commit_lr_scale": "commit_lr_scale",
+    "commit_lr_epochs": "commit_lr_epochs",
+    "quant_calib_batches": "quant_calib_batches",
+    "fanin_rescale": "fanin_rescale",
+    "fanin_probe_steps": "fanin_probe_steps",
+    "fanin_max_scale": "fanin_max_scale",
+    "cudnn_benchmark": "cudnn_benchmark",
+    "no_tf32": "no_tf32",
 }
 
 # yaml 里允许出现但不是顶层标量的块
