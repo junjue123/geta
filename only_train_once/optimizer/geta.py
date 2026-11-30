@@ -1020,7 +1020,14 @@ class GETA(BaseHybridSparseOptimizer):
         self._bn_recalib_needed = True
         for group in self.param_groups:
             if group["is_prunable"] and not group["is_auxiliary"]:
-                group["pruned_idxes"].extend(group["active_redundant_idxes"].copy())
+                # 去重: 正常路径 top_indices 已 setdiff 掉已剪组, active 与 pruned 不会相交;
+                # 但 resume/外部注入 active 时可能重叠, 重复索引会让 important_idxes
+                # 与 len(pruned) 口径各自自洽却与账本不一致(实测 [0,1,2,3,0])。
+                _pr = group["pruned_idxes"]
+                _pr.extend(
+                    i for i in group["active_redundant_idxes"].copy()
+                    if i not in _pr
+                )
                 group["active_redundant_idxes"].clear()
                 group["important_idxes"] = [
                     i
