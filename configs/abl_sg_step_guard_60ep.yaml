@@ -1,0 +1,158 @@
+# AB-SG-STEP-GUARD: abl_sg_step_b8_60ep 的 60 期原日程版, 唯一新增 = collapse_ratio 0.3 / explode_ratio 10
+# 目的: S 臂 ep13 崩塌源于 raw≈0 -> want 爆表; 开防塌跳过后看 step 能否撑过同一窗口。
+model: resnet20
+modes: daco
+quant_mode: weight_only
+
+epochs: 50
+cooldown_epochs: 10
+warmup_epochs: 0
+seed: 1
+init_from: outputs/full_sgd_sp03/checkpoints/resnet20_daco_ep50.pt
+# deterministic: true —— 与 F14 基准同口径(cudnn.deterministic=True, benchmark=False)
+deterministic: true
+lr: 0.1
+lr_eta_min_ratio: 0.0
+variant: sgd
+momentum: 0.9
+
+bn_recalib_cooldown: true
+
+dataset:
+  data_dir: datasets/cifar10
+  batch_size: 128
+  num_workers: 4
+  eval_batch_size: 256
+  normalization:
+    mean: [0.4914, 0.4822, 0.4465]
+    std: [0.2023, 0.1994, 0.2010]
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0005
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+prototypes:
+  max_samples: 2000
+
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+out: outputs/abl_sg_step_guard_60ep
+ckpt_every: 1
+
+prune_shape: cosine
+prune_floor: 0.0
+prune_budget: rcajs
+
+logging:
+  level: info
+
+compression:
+  target_group_sparsity: 0.4
+  fixed_bit_wt: 8
+  bit_reduction: 0
+  min_bit_wt: 8
+  max_bit_wt: 8
+  min_bit_act: 2
+  max_bit_act: 16
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.5
+
+distill:
+  enabled: true
+
+  teacher:
+    source: trajectory
+    hist:
+      enabled: true
+      dynamic: true
+      dense_epoch: 50
+      nearest_window: 3
+      random_window: 20
+      random_seed: 1
+      source_dir: outputs/full_sgd_sp03
+      source_mode: daco
+      max_count: 3
+      require_warmup_mid: false
+      coordinate: compression
+      admit_acc_delta: 0.02
+    cf:
+      enabled: false
+      implement: shadow
+
+  decision:
+    enabled: false
+    ref_kl:
+      enabled: false
+
+  feature:
+    enabled: true
+    mode: mgd
+    taps: [auto]
+    tap_level: block
+    budget: sensitivity
+    alpha: 1.0
+    target_ratio: 0.10
+    mgd:
+      mask_ratio: 0.5
+      lr: 0.001
+    schedule:
+      enabled: false
+    # 修复点 1: 分母下限 + 归一化值上限
+    tap_norm:
+      enabled: true
+      ema: 0.9
+      clamp_max: 2.0
+      ref_floor: 0.5
+    # 修复点 2: 倍率每期最多变 2 倍, 期内冻结
+    scale_guard:
+      max_growth: 2.0
+      # 防塌保护: raw 跌破 0.3*EMA 即跳过该步(不恢复, 避免 want 在 raw≈0 时爆表)
+      collapse_ratio: 0.3
+      explode_ratio: 10.0
+      explode_recover_steps: 0
+      track: step
+    teacher_weight:
+      enabled: true
+      mode: cka
+      temperature: 0.1
+      floor: 0.05
+      ema: 0.9
+      every_steps: 100
+      log_every_epochs: 1
+
+  weight:
+    enabled: false
+
+  ramp:
+    enabled: false
+
+  diagnostics:
+    effective_rank:
+      enabled: true
+      p_star: 0.9
+      every_steps: 50
+    probe:
+      enabled: true
+      every_epochs: 1
+      batches: 1
+      layers: [layer1, layer2, layer3]
+    jsonl:
+      enabled: true
+      every_steps: 5
+
