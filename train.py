@@ -881,6 +881,16 @@ def build_optimizer(model, dummy, device, mode, joint_epochs, log_dir,
         fixed_bit = int(fixed_bit)
         if not (2 <= fixed_bit <= 16):
             raise ValueError(f"compression.fixed_bit_wt 必须在 [2,16], got {fixed_bit}")
+        # 2026-11-30 审计(2.1): per_layer 车道会用自己的 cap(default/map) 再钳一次,
+        # 实测 fixed=8 + bit_cap_default=4 时权重实际是 4bit —— 两个"钉死"机制打架,
+        # 日志还说配置写的是 8。这种组合只能报错, 不能让它静默选一个。
+        _pm_this = str((cfg.get("compression") or {}).get("bit_cap_mode", "off")
+                       or "off").lower()
+        if _pm_this == "per_layer":
+            p.error("compression.fixed_bit_wt=%d 与 bit_cap_mode=per_layer 冲突: "
+                    "逐层车道会把位宽再钳到 bit_cap_default/bit_cap_map, "
+                    "实际不等于 %d bit。二选一: 要么删 fixed_bit_wt 用车道, "
+                    "要么 bit_cap_mode=off 用全局固定。" % (fixed_bit, fixed_bit))
         PAPER_DEFAULTS["min_bit_wt"] = fixed_bit
         PAPER_DEFAULTS["max_bit_wt"] = fixed_bit
         PAPER_DEFAULTS["bit_reduction"] = 0
@@ -2195,15 +2205,17 @@ def run_experiment(args, mode):
     # 覆盖保护: 同一个 out 目录里已经有 epoch 快照时不静默覆盖。
     # 两个实验写同一个 out 会互相踩 ckpt 与 history.jsonl, 事后极难分辨。
     if os.path.isdir(ckpt_dir):
+        # 认该 mode 下任意 .pt（含 _latest/_final）：ckpt_every=0 的臂只落这两个，
+        # 只查 *_ep*.pt 会让"重跑同 out"静默覆盖掉唯一的 final 快照。
+        _pfx = f"{args.model}_{mode}"
         existing = [f for f in os.listdir(ckpt_dir)
-                    if f.startswith(f"{args.model}_{mode}_ep")
-                    and f.endswith(".pt")]
+                    if f.startswith(_pfx) and f.endswith(".pt")]
         do_resume = bool(getattr(args, "resume_from", None)
                          or getattr(args, "resume", False))
         if existing and not do_resume and not getattr(args, "overwrite", False):
             raise SystemExit(
                 f"[CONFIG] out={args.out} 的 checkpoints/ 里已有 {len(existing)} 个 "
-                f"{args.model}_{mode}_ep*.pt (最新 {sorted(existing)[-1]})。\n"
+                f"{_pfx}*.pt (最新 {sorted(existing)[-1]})。\n"
                 f"  换一个 out, 或显式 --overwrite / --resume / --resume-from 后再跑。")
     os.makedirs(ckpt_dir, exist_ok=True)
     latest_ckpt = os.path.join(ckpt_dir, f"{args.model}_{mode}_latest.pt")
@@ -3179,6 +3191,16 @@ def _apply_config(p):
         fixed_bit = int(fixed_bit)
         if not (2 <= fixed_bit <= 16):
             p.error(f"compression.fixed_bit_wt 必须在 [2,16], got {fixed_bit}")
+        # 2026-11-30 审计(2.1): per_layer 车道会用自己的 cap(default/map) 再钳一次,
+        # 实测 fixed=8 + bit_cap_default=4 时权重实际是 4bit —— 两个"钉死"机制打架,
+        # 日志还说配置写的是 8。这种组合只能报错, 不能让它静默选一个。
+        _pm_this = str((cfg.get("compression") or {}).get("bit_cap_mode", "off")
+                       or "off").lower()
+        if _pm_this == "per_layer":
+            p.error("compression.fixed_bit_wt=%d 与 bit_cap_mode=per_layer 冲突: "
+                    "逐层车道会把位宽再钳到 bit_cap_default/bit_cap_map, "
+                    "实际不等于 %d bit。二选一: 要么删 fixed_bit_wt 用车道, "
+                    "要么 bit_cap_mode=off 用全局固定。" % (fixed_bit, fixed_bit))
         PAPER_DEFAULTS["min_bit_wt"] = fixed_bit
         PAPER_DEFAULTS["max_bit_wt"] = fixed_bit
         PAPER_DEFAULTS["bit_reduction"] = 0
