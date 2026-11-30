@@ -742,16 +742,25 @@ _QREFIT_ON = ("weight", "on", "mse", "true", "1")
 
 
 def _cap_for_scale(name, kind="weight"):
-    """该层的位宽上限（把重校准得到的 d 夹回合法区间）。"""
+    """该层的位宽上限（把重校准得到的 d 夹回合法区间）。
+
+    键匹配与优化器 GETA._bit_cap_of 保持**精确层名**（同一套模块名: "conv1" /
+    "layer1.0.conv1"）。历史实现用 `name == k or name.endswith("." + k)`，
+    于是表里一个 "conv1" 会连带命中 layer1/2/3 的 conv1，qm_refit 开/关时
+    同一位宽表算出两套上限（2026-11-30 实测 layer1.0.conv1: opt=4, qrefit=8）。
+    """
     mode = str(PAPER_DEFAULTS.get("bit_cap_mode", "off") or "off").lower()
     key = "bit_cap_map" if kind == "weight" else "bit_cap_map_act"
     mx = "max_bit_wt" if kind == "weight" else "max_bit_act"
+    base = int(PAPER_DEFAULTS.get(mx, 4) or 4)
     if mode != "per_layer":
-        return int(PAPER_DEFAULTS.get(mx, 4))
-    for k, v in dict(PAPER_DEFAULTS.get(key) or {}).items():
-        if name == k or name.endswith("." + k):
-            return int(v)
-    return int(PAPER_DEFAULTS.get("bit_cap_default", 4))
+        return base
+    m = dict(PAPER_DEFAULTS.get(key) or {})
+    if name in m:
+        return min(int(m[name]), base)
+    _def = PAPER_DEFAULTS.get("bit_cap_default")
+    _def = base if _def is None else int(_def)
+    return min(_def, base)
 
 
 def _q_mse(w, d, q_m):
