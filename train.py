@@ -1125,6 +1125,19 @@ def configure_training_schedule(opt, warmup_epochs, joint_epochs, steps_per_epoc
                                 prune_budget="rcajs", tag="",
                                 prune_end_ratio=1.0, prune_layer_cap=0.0,
                                 prune_size_bias=0.0):
+    # 2026-11-30 审计(3.1/3.3): yaml 注入绕过 argparse 的 choices, 拼错会静默走另一条分支 ——
+    # prune_budget 非 "fixed" 一律落进 rcajs 闭环, prune_shape 非 "cosine" 一律按线性摊。
+    _pb = str(prune_budget or "fixed").strip().lower()
+    if _pb not in ("fixed", "rcajs"):
+        raise ValueError("prune_budget 只能是 fixed|rcajs, got %r" % (prune_budget,))
+    prune_budget = _pb
+    _ps = str(prune_shape or "linear").strip().lower()
+    if _ps not in ("linear", "cosine"):
+        raise ValueError("prune_shape 只能是 linear|cosine, got %r" % (prune_shape,))
+    prune_shape = _ps
+    _er = float(prune_end_ratio)
+    if not (0.0 < _er <= 1.0):
+        raise ValueError("prune_end_ratio 必须在 (0,1], got %r" % (prune_end_ratio,))
     opt.prune_budget = prune_budget   # "fixed"=纯GETA固定预算 / "rcajs"=DACO闭环
     # 每层已剪组比例上限(0=关): 50% 口径下深层会被压穿(f_in→0.88), 见 docs/ANALYSIS 48.
     opt.prune_layer_cap = float(prune_layer_cap or 0.0)
@@ -2708,6 +2721,9 @@ _YAML_TO_ARG = {
     "prune_shape": "prune_shape", "prune_floor": "prune_floor",
     "prune_budget": "prune_budget", "root": "root",
     "prune_size_bias": "prune_size_bias",
+    # 2026-11-30 审计(3.3): 这两个键原先只能命令行传, yaml 写了会被当未知键忽略
+    "prune_end_ratio": "prune_end_ratio",
+    "prune_layer_cap": "prune_layer_cap",
     "deterministic": "deterministic", "quant_mode": "quant_mode",
     "amp": "amp",
     # optimizer 块
@@ -2845,7 +2861,9 @@ def _normalize_schema(cfg, path=""):
     _used("run", _RUN_FLAT)
     _used("optim", ("optimizer",))
     _used("data", ("dataset",))
-    _used("compact", ("prune_shape", "prune_floor", "prune_budget", "compression"))
+    _used("compact", ("prune_shape", "prune_floor", "prune_budget",
+                      "prune_end_ratio", "prune_layer_cap", "prune_size_bias",
+                      "compression"))
     _used("log", ("logging",))
 
     out = dict(cfg)
@@ -2957,9 +2975,16 @@ def _normalize_schema(cfg, path=""):
                           "noise_ratio": "diffusion_noise_ratio"}
                 for c, cv in ctrl.items():
                     blk[keymap.get(c, c)] = cv
+            elif k == "end_ratio":
+                out["prune_end_ratio"] = v
+            elif k == "layer_cap":
+                out["prune_layer_cap"] = v
+            elif k == "size_bias":
+                out["prune_size_bias"] = v
             else:
-                raise _SchemaError(f"compact.{k} 不是合法键, 合法: sparsity/budget/"
-                                   f"shape/floor/quant/bit/ctrl")
+                raise _SchemaError(
+                    f"compact.{k} 不是合法键, 合法: sparsity/budget/"
+                    f"shape/floor/end_ratio/layer_cap/size_bias/quant/bit/ctrl")
         out["compression"] = blk
         out.pop("compact")
 
