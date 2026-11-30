@@ -2701,9 +2701,22 @@ def save_result(result, out_dir):
               "total_epochs", "best_val_acc", "final_val_acc",
               "final_prune_ratio", "final_avg_weight_bit",
               "final_overall_compress", "elapsed_minutes", "timestamp"]
+    # [平台期口径] 主表已改用 plateau_acc, 但历史 csv 表头只有 13 列(best_acc 口径)。
+    # 新文件在末尾补一列; 已存在的老文件沿用其原表头, 避免列错位(extrasaction 丢掉新列)。
     exists = os.path.exists(csv_path)
+    write_fields = fields
+    if exists:
+        try:
+            with open(csv_path, "r", newline="", encoding="utf-8") as _r:
+                _hdr = next(csv.reader(_r), None)
+            if _hdr:
+                write_fields = _hdr
+        except Exception:
+            pass
+    else:
+        write_fields = fields + ["best_plateau_acc"]
     with open(csv_path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=write_fields, extrasaction="ignore")
         if not exists:
             w.writeheader()
         w.writerow(result)
