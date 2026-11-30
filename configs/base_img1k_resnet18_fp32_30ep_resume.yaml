@@ -1,0 +1,57 @@
+# ResNet-18 / ImageNet-1k 纯 FP32 热身(warmup 30 期, 不做压缩)。
+# 30 期: 本机实测 36.6min/期 => 约 18h; ckpt_every 5 保留 ep5..ep30 便于换卡后从任意起点接续。
+# 后续压缩/蒸馏按用户要求换卡执行, 本机只负责产 warmup 权重。
+model: {name: resnet18_imagenet, num_classes: 1000, img_size: 224, norm: imagenet}
+modes: baseline
+quant_mode: weight_and_activation
+
+run:
+  out: outputs/base_img1k_resnet18_fp32_30ep
+  ckpt_every: 1
+  # resume from ep3 latest (2026-11-25): 11-23 23:27 进程中断, 从 ep3 续 27 期
+  resume_from: outputs/base_img1k_resnet18_fp32_30ep/checkpoints/resnet18_imagenet_baseline_latest.pt
+
+schedule:
+  joint: 0
+  warmup: 30
+  cooldown: 0
+  lr: 0.05
+  eta_min_ratio: 0.0
+  variant: sgd
+  momentum: 0.9
+  seed: 1
+  deterministic: false
+
+data:
+  name: imagenet
+  root: D:/imagenet/imagenet_data
+  batch_size: 64
+  eval_batch_size: 64
+  num_workers: 8
+  subsets: {eval: 5000, bn: 2000}
+  augmentation:
+    random_crop_padding: 0
+    random_horizontal_flip: true
+
+optim:
+  lr_quant: 0.001
+  weight_decay: 0.0001
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+
+compact:
+  sparsity: 0.0
+  budget: fixed
+  shape: linear
+  floor: 0.0
+  bit: {mode: auto, min_wt: 4, max_wt: 16, min_act: 2, max_act: 16}
+  ctrl: {phi_a: 0.9, phi_b: 0.9, kappa: 0.5, W: 1, beta_p: 1.0}
+
+log:
+  level: info
+
+prototypes: {max_samples: 0}  # <=0 关闭 t-SNE 原型抽取
+distill: {enabled: false}
+

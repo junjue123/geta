@@ -2717,12 +2717,15 @@ _YAML_TO_ARG = {
     "fanin_max_scale": "fanin_max_scale",
     "cudnn_benchmark": "cudnn_benchmark",
     "no_tf32": "no_tf32",
+    # 覆盖 / 严格模式也进 yaml：一个实验的全部行为必须能从配置文件还原
+    "overwrite": "overwrite", "strict_config": "strict_config",
 }
 
 # yaml 里允许出现但不是顶层标量的块
 _YAML_BLOCKS = {
     "dataset", "optimizer", "prototypes", "debug", "logging",
     "compression", "distill", "distill_overrides", "baseline_override",
+    "set_distill",
 }
 
 
@@ -2753,9 +2756,31 @@ _SCHEDULE_MAP = {"joint": "epochs", "warmup": "warmup_epochs",
                  "eta_min_ratio": "lr_eta_min_ratio", "variant": "variant",
                  "momentum": "momentum", "seed": "seed",
                  "deterministic": "deterministic"}
-_RUN_MAP = {"out": "out", "ckpt_every": "ckpt_every", "device": "device",
-            "seed": "seed", "deterministic": "deterministic", "amp": "amp",
-            "root": "root"}
+_RUN_MAP = {
+    # 规范入口 run 块 = 所有"怎么跑"的开关键；每键只允许一个归属处（见 _used 冲突检查）。
+    "out": "out", "ckpt_every": "ckpt_every", "device": "device",
+    "amp": "amp", "root": "root",
+    "overwrite": "overwrite", "strict_config": "strict_config",
+    "cudnn_benchmark": "cudnn_benchmark", "no_tf32": "no_tf32",
+    # 续训 / 起点（命令行 --resume-from 仍可临时覆盖）
+    "resume": "resume", "resume_from": "resume_from", "init_from": "init_from",
+    "lr_override_on_resume": "lr_override_on_resume",
+    # BN 重估 / commit 学习率 / 量化标定 / 存活通道补偿：同属"怎么跑"
+    "bn_recalib_cooldown": "bn_recalib_cooldown",
+    "no_bn_recalib": "no_bn_recalib",
+    "bn_immediate_recalib": "bn_immediate_recalib",
+    "bn_recalib_bs": "bn_recalib_bs",
+    "bn_eval_dual": "bn_eval_dual",
+    "bn_eval_dual_batches": "bn_eval_dual_batches",
+    "commit_lr_scale": "commit_lr_scale",
+    "commit_lr_epochs": "commit_lr_epochs",
+    "quant_calib_batches": "quant_calib_batches",
+    "fanin_rescale": "fanin_rescale",
+    "fanin_probe_steps": "fanin_probe_steps",
+    "fanin_max_scale": "fanin_max_scale",
+}
+# run 块拥有的扁平键（写块就不许再写这些扁平键，否则冲突）
+_RUN_FLAT = tuple(sorted(set(_RUN_MAP.values())))
 _OPTIM_MAP = {"weight_decay": "weight_decay", "lr_quant": "lr_quant",
               "importance_criteria": "importance_criteria",
               "projection_periods": "projection_periods",
@@ -2796,7 +2821,7 @@ def _normalize_schema(cfg, path=""):
     _used("schedule", ("epochs", "warmup_epochs", "cooldown_epochs", "lr",
                        "variant", "momentum", "lr_eta_min_ratio", "seed",
                        "deterministic"))
-    _used("run", ("out", "ckpt_every", "device", "amp", "root"))
+    _used("run", _RUN_FLAT)
     _used("optim", ("optimizer",))
     _used("data", ("dataset",))
     _used("compact", ("prune_shape", "prune_floor", "prune_budget", "compression"))
@@ -3194,7 +3219,9 @@ def _apply_config(p):
     if raw_distill is not None:
         from only_train_once.distillation import config as _dcfg
         # 覆盖来源: yaml 的 distill_overrides 列表 + 命令行 --set-distill(可重复)
-        yaml_overrides = list(cfg.get("distill_overrides") or [])
+        # set_distill 是 --set-distill 的 yaml 写法，与 distill_overrides 等价
+        yaml_overrides = (list(cfg.get("distill_overrides") or [])
+                          + list(cfg.get("set_distill") or []))
         cli_overrides = _find_distill_overrides(sys.argv[1:])
         DISTILL_CFG = _dcfg.resolve(raw_distill)
         if yaml_overrides or cli_overrides:
