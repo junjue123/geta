@@ -26,7 +26,9 @@ def bit_width_from_qparams(q_m, d_quant, t_quant=None):
     if not (math.isfinite(q_abs) and math.isfinite(d_abs) and math.isfinite(t)):
         raise ValueError("non-finite quant params")
     if q_abs < 1e-10 or d_abs < 1e-10:
-        raise ValueError("degenerate quant params")
+        # 12-01: 整组被剪空(权重全 0)或步长塌到 0 时, 该组不承载任何可表示值 -> 0 比特。
+        # 原实现此处 raise, 会在 ep32 这类"某层被剪死"的臂里把整个训练打断。
+        return 0
     _exp = max(min(t * math.log(q_abs), 50.0), -50.0)
     levels_per_side = int(round(math.exp(_exp) / d_abs))
     levels = 2 * levels_per_side + 1

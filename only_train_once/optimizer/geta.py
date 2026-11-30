@@ -1866,6 +1866,9 @@ class GETA(BaseHybridSparseOptimizer):
             return None
         if not (math.isfinite(q_abs) and math.isfinite(d_abs) and math.isfinite(t_val)):
             return None
+        if q_abs < 1e-10 or d_abs < 1e-10:
+            # 退化组(整层被剪空/步长为 0): 不参与位宽统计, 沿用上次有效位宽
+            return None
 
         # Clamp exponent to avoid overflow
         _exp = t_val * math.log(max(q_abs, 1e-10))
