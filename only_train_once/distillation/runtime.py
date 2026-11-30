@@ -964,6 +964,16 @@ class DistillRuntime:
         if adv_mode == "positive":
             # §23 的最终形式: 只对正优势项加权, 等价于 -\frac1{|P|}\sum (A_i)_+\log p
             w = F.relu(adv)
+            # 4.3 审计: correctness_mode=binary 且只有 correctness 一路时,
+            # relu(adv) 对同组所有"判对"视图的权重恒等于 (1-组内均值),
+            # 优势只剩"对/错"两档, 等于等权 -> 与"哪支教师更自信"无关。
+            # 只提示不改行为(历史 margin 臂逐位不变); 要分辨率请显式设 margin。
+            if (_cmode == "binary" and not decouple
+                    and T is None and K is None and KLm is None):
+                self._warn_once("binary_adv_equal",
+                                "reward.correctness_mode=binary 且只有 correctness 一路: "
+                                "relu(adv) 对同组所有判对视图等权, 优势等价等权; "
+                                "需要细粒度请设 correctness_mode: margin")
         else:
             w = adv
         denom = torch.clamp((w > 0).sum(), min=1) if adv_mode == "positive" \
