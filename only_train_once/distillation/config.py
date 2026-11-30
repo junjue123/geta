@@ -325,7 +325,11 @@ DISTILL_DEFAULTS = {
         #   每期第一步算一次锚点, 期内固定; 锚点相对上一期最多变 max_growth 倍(0=关闭, 逐步重标定)。
         #   没有限速时, 任一 tap 坍缩 -> 总原始量级骤降 -> 倍率在期内暴涨 20 倍以上
         #   (block 臂 ep9: feat_scale 0.0015 -> 0.0346), 剩下的 tap 被超额放大 -> 过冲 -> 再坍缩。
-        "scale_guard": {"max_growth": 0.0},
+        "scale_guard": {"max_growth": 0.0,
+                       # track: epoch(默认, 期内冻结锚点) / step(期内也跟 want)。
+                       #   实现见 runtime._feature_loss_v2 1617-1640; 此前未登记进 defaults,
+                       #   任何 yaml 写 track 都会被 strict 校验判未知键而解析失败(死键)。
+                       "track": "epoch"},
     },
 
     # ---------------- 参数层 ----------------
@@ -437,6 +441,7 @@ ENUMS = {
     "feature.mgd.mask_mode": ["random", "pruned"],
     "feature.mgd.domain": ["full", "alive"],
     "feature.mgd.persist": ["epoch", "role"],
+    "feature.scale_guard.track": ["epoch", "step"],
     "feature.s2h.loss": ["mse"],
     "feature.schedule.mode": ["progressive", "decay"],
     "feature.divergence": ["forward", "reverse"],
