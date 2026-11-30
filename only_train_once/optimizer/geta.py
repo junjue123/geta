@@ -14,6 +14,7 @@ from only_train_once.transform import (
 
 from only_train_once.utils.log_switches import on as _log_on
 from only_train_once.utils.log_switches import every as _log_every
+from only_train_once.quantization.bitwidth import bit_width_from_qparams
 
 from .base_hybrid_sparse_optimizer import BaseHybridSparseOptimizer
 from .importance_score import set_log_dir as _set_score_log_dir
@@ -1862,7 +1863,7 @@ class GETA(BaseHybridSparseOptimizer):
         # Clamp exponent to avoid overflow
         _exp = t_val * math.log(max(q_abs, 1e-10))
         _exp = max(min(_exp, 50.0), -50.0)
-        bit_width = math.log2(math.exp(_exp) / max(d_abs, 1e-10) + 1) + 1
+        bit_width = float(bit_width_from_qparams(q_abs, d_abs, t_val))
 
         if not math.isfinite(bit_width):
             return None

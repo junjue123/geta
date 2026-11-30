@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 from .quant_layers import LAYER_TO_QUANTLAYER, QuantizeMixin, QuantizationMode, QuantizationType
+from only_train_once.quantization.bitwidth import bit_width_from_qparams
 
 """
 The model_to_quantize_model supports
@@ -248,7 +249,7 @@ def get_bitwidth_dict(
     bit_dict: Dict[str, Dict[str, float]] = {}
 
     def _calculate_bitwidth(d_quant: float, q_m: float, t_quant: float = 1.0) -> float:
-        return math.log2(math.exp(t_quant * math.log(abs(q_m))) / abs(d_quant) + 1) + 1
+        return float(bit_width_from_qparams(q_m, d_quant, t_quant))
 
     for key, params in param_dict.items():
         bit_dict[key] = {}

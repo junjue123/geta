@@ -8,6 +8,8 @@ from typing import Callable, Tuple, Union
 import torch
 import torch.nn as nn
 
+from only_train_once.quantization.bitwidth import bit_width_from_qparams
+
 
 # ---------------------------------------------------------------------------
 # 量化旁路(soft 前向)
@@ -566,7 +568,7 @@ class QuantizeMixin:
         else:
             raise NotImplementedError
 
-        return round(math.log2(math.exp(t * math.log(qmax)) / abs(d) + 1) + 1)
+        return bit_width_from_qparams(qmax, d, t)
 
     @property
     def activation_bit(self) -> int:
@@ -582,7 +584,7 @@ class QuantizeMixin:
         else:
             raise NotImplementedError
 
-        return round(math.log2(math.exp(t * math.log(qmax)) / abs(d) + 1) + 1)
+        return bit_width_from_qparams(qmax, d, t)
 
 
 def initialize_quant_layer(

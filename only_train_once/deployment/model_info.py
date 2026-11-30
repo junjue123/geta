@@ -10,6 +10,7 @@
 """
 
 import math
+from only_train_once.quantization.bitwidth import bit_width_from_qparams
 import json
 import logging
 from typing import Dict, List, Optional, Tuple, Any
@@ -287,7 +288,7 @@ def _compute_bit_width(d_quant: float, q_m: float, t_quant: float) -> int:
         return 32
 
     try:
-        bit_width = round(math.log2(math.exp(t_quant * math.log(qmax)) / abs(d_quant) + 1) + 1)
+        bit_width = bit_width_from_qparams(qmax, d_quant, t_quant)
         return max(1, min(32, bit_width))
     except (ValueError, OverflowError):
         return 32
