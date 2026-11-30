@@ -139,8 +139,14 @@ class TeacherPool:
         self._acc_cache = {}       # ep -> val acc (ckpt 不可变, 可跨期复用)
 
         t = cfg["teacher"]
-        self._build_hist(t["hist"], out_dir, model_name, mode, model_factory)
-        self._build_cf(t["cf"], model)
+        # teacher.source 原先只声明、从不读取(389 份配置写了但全是 trajectory, 无后果)。
+        # 2026-11-30 审计后接上: source=none 表示"不要教师", 与 hist/cf 的 enabled 无关。
+        if str(t.get("source", "trajectory")) == "none":
+            self.notes.append("teacher.source=none -> 不加载 T_hist / T_cf")
+            self._log("DISTILL", self.notes[-1])
+        else:
+            self._build_hist(t["hist"], out_dir, model_name, mode, model_factory)
+            self._build_cf(t["cf"], model)
 
     # ---------------- T_hist ----------------
     def _prep_teacher(self, m):

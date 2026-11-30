@@ -3287,6 +3287,15 @@ def _apply_config(p):
             _log("DISTILL", f"覆盖: {yaml_overrides + cli_overrides}")
         for line in _dcfg.summary_lines(DISTILL_CFG):
             _log("DISTILL", line)
+
+        # 2026-11-30 审计: 13 份 nodistill 控制臂把模板整块抄下来(子块 enabled=true)
+        # 却把总开关关掉 -> 运行时不创建, 子块全不生效。显式提示, 避免配置读起来像开了。
+        if not DISTILL_CFG.get("enabled"):
+            _sub = [k for k in ("decision", "feature", "weight")
+                    if DISTILL_CFG.get(k, {}).get("enabled")]
+            if _sub:
+                _log("DISTILL", f"[W-SUBOFF] distill.enabled=false, 但 {_sub} 子块 enabled=true: "
+                                "整块不会挂载(运行时根本不创建), 这些开关不生效")
     else:
         DISTILL_CFG = None
         if _find_distill_overrides(sys.argv[1:]):
