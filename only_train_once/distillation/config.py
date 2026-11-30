@@ -139,11 +139,11 @@ DISTILL_DEFAULTS = {
             "consistency_mode": "plain",  # plain(只要与干净视图同判) | conjunctive(M2: 同判 ∧ 两边都判对)
             "teacher_agreement_mode": "plain",  # T 路的合取门: plain(与教师影子同判即得分) | conjunctive(同判 ∧ 双方都判对)
             "mode": "binary",            # binary(0/1 求和) | ranked(E3: 组内名次 rank/(G-1))
-            # correctness 那一路的形态, 只剩 margin(正确类 logit 与组内次大 logit 之差,
-            # tanh 压到 [-1,1])。binary(1[pred==y]) 已移除: 只开 correctness 一路时
-            # relu(adv) = (1-p)·C, 同组所有判对视图权重完全相同(等权退化, 与教师自信
-            # 无关), 2026-11-30 审计后删掉。margin 是连续量, 组内几乎不会全相等,
-            # 同时满足"组内有差异"与"方向与正确性单调"。
+            # correctness 那一路的形态。默认 margin(正确类 logit 与组内次大 logit 之差,
+            # tanh 压到 [-1,1]): 连续量, 组内几乎不会全相等, 同时满足"组内有差异"与
+            # "方向与正确性单调"。binary(1[pred==y]) 仍可选(能跑, 只是分辨率只有对/错
+            # 两档): 只开 correctness 一路时 relu(adv)=(1-p)·C, 同组所有判对视图权重
+            # 完全相同(等权退化), 运行时会打一次性 WARN, 要分辨率请用 margin。
             "correctness_mode": "margin",
             "margin_temp": 1.0,          # margin 的 tanh 温度: 越大越陡, 1.0 约等于把
                                          # |margin|>3 的样本饱和到 ±1
@@ -422,8 +422,9 @@ ENUMS = {
     "decision.group_mode": ["augment", "teacher"],
     "decision.soft_distill.teacher": ["self", "hist"],
     "decision.reward.mode": ["binary", "ranked"],
-    # binary 已移除(等权退化): 写 binary 会直接报不合法, 不再静默等价
-    "decision.reward.correctness_mode": ["margin"],
+    # binary 保留为可选(能跑但组内分辨率只有 0/1, 只开 correctness 一路时等权退化,
+    # 运行时打一次性 WARN); 默认值见 DEFAULTS 里的 margin
+    "decision.reward.correctness_mode": ["binary", "margin"],
     "decision.reward.consistency_mode": ["plain", "conjunctive"],
     "decision.reward.teacher_agreement_mode": ["plain", "conjunctive"],
     "decision.gate.mode": ["hard", "cosine"],
