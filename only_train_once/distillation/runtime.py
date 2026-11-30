@@ -183,6 +183,8 @@ class DistillRuntime:
         self._feat_scale_prev = None           # 上一期的锚点(限制单期增长倍数)
         self._feat_raw_ema = None              # 特征项原始量级 EMA(collapse_guard 用)
         self._feat_skip_streak = 0          # 特征项连续被 guard 跳过的步数(explode_recover_steps 用)
+        self._feat_want_prev = None            # 上一检查步的 want(环比突变告警用)
+
         # F10 强度脉冲: 剪枝事件(支撑集刚变)之后 N 步内把 target_ratio 抬到 peak 倍。
         # 记的是事件发生的 step, 不用递减计数, 免得和 ramp 的账混在一起。
         self._prev_sparsity = None
@@ -1609,6 +1611,16 @@ class DistillRuntime:
                     self._feat_skip_streak = 0
                 self._feat_raw_ema = raw if _ema is None else (0.9 * _ema + 0.1 * raw)
             want = min(1000.0, tr * float(ce_ref) / (raw + 1e-8))
+            # 静默崩取证: 12-01 的 S 臂在 ep13 一步内 raw≈0 -> want 涨 2e4 倍, 全程无告警。
+            _pw = self._feat_want_prev
+            if _pw and _pw > 0:
+                _wr = want / _pw
+                if _wr > 10.0 or _wr < 0.1:
+                    self._warn_once("feat_want_jump",
+                                    "特征项目标倍率突变 %.3g -> %.3g (%.0fx), raw=%.3g; "
+                                    "单步内特征量级坍塌/暴涨, 若随后 val 骤降请查 tap 与剪枝步"
+                                    % (_pw, want, _wr, raw))
+            self._feat_want_prev = want
             # scale_guard: 期内固定倍率(每期首步定锚), 跨期增长不超过 max_growth 倍。
             # 不限速时, 任一 tap 坍缩 -> 总原始量级骤降 -> 倍率在期内暴涨 20 倍以上,
             # 剩下的 tap 被超额放大 -> 过冲 -> 再坍缩(block 臂 ep9 的 0.0015 -> 0.0346)。
