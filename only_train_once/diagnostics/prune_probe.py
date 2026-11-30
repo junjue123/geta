@@ -218,68 +218,78 @@ class PruneProbe:
         self._step += 1
         if (self._step - 1) % self.every != 0:
             return None
-        x = self._get_probe_x(loader)
-        if x is None:
-            return None
-
-        feats = self._forward_features(model, x)
-        weights = self._snap_weights(model)
-        qweights = self._snap_quant_weights(model)
-        bns = self._snap_bn(model)
-
-        prev = self._prev or {}
-        spars = _as_float(metrics.get("group_sparsity"))
-        prev_spars = prev.get("spars")
-        rec = {
-            "ep": int(ep),
-            "phase": str(phase),
-            "lr": _as_float(lr),
-            "spars": spars,
-            "prev_spars": prev_spars,
-            "spars_delta": (_as_float(spars - prev_spars)
-                            if spars is not None and prev_spars is not None else None),
-            "prune_ratio": _as_float(metrics.get("prune_ratio")),
-            "avg_weight_bit": _as_float(metrics.get("avg_wb")),
-            "overall_compress": _as_float(metrics.get("overall_compress")),
-            "feat": self._feature_stats(feats, prev.get("feat")),
-            "weight": self._weight_stats(weights, prev.get("weight")),
-            "quant_weight": self._quant_stats(qweights, prev.get("quant_weight")),
-            "bn": self._bn_stats(bns, prev.get("bn")),
-        }
+        # [RNG 隔离] 首次 _get_probe_x 会 iter(loader) 一次; 每次建迭代器都要从主进程
+        # 全局 RNG 取一次 _base_seed(与 num_workers 无关), 会让"开探针"与"关探针"两臂
+        # 的增强随机流错位一位。探针声明只读, 这里保存/复原 RNG, 保证训练轨迹逐位不变。
+        _rng_cpu = torch.get_rng_state()
+        _rng_cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
         try:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except Exception as e:
-            self.log("DIAG", f"probe 写入失败: {e}")
+            x = self._get_probe_x(loader)
+            if x is None:
+                return None
 
-        # 控制台只打一行, 重点看 feat rel / quant weight rel / BN
-        parts = []
-        for name in self.layers:
-            s = rec["feat"].get(name, {})
-            if "rel_l2" in s:
-                parts.append(f"{name}:rel={s['rel_l2']:.3f},cos={s['cos']:.3f}")
-            elif s.get("shape_changed"):
-                parts.append(f"{name}:shape_changed")
-        w = rec["weight"].get("_all", {})
-        q = rec["quant_weight"]
-        bn = rec["bn"]
-        msg = (f"ep{ep} {phase} spars={spars if spars is not None else 'NA'}"
-               f"(d={rec['spars_delta'] if rec['spars_delta'] is not None else 'NA'}) "
-               f"bit={rec['avg_weight_bit'] if rec['avg_weight_bit'] is not None else 'NA'} "
-               f"| " + " ".join(parts) +
-               f" | w_rel={w.get('mean_rel', float('nan')):.3f}"
-               f"(max={w.get('max_rel', float('nan')):.3f})"
-               f" q_rel={q.get('mean_rel', float('nan')):.3f}"
-               f" q_chg={q.get('mean_changed_frac', float('nan')):.3f}"
-               f" | bn_rel={bn.get('mean_rel', float('nan')):.3f}"
-               f" bn_var={bn.get('var_mean_rel', float('nan')):.3f}")
-        self.log("DIAG", msg)
+            feats = self._forward_features(model, x)
+            weights = self._snap_weights(model)
+            qweights = self._snap_quant_weights(model)
+            bns = self._snap_bn(model)
 
-        self._prev = {
-            "spars": spars,
-            "feat": feats,
-            "weight": weights,
-            "quant_weight": qweights,
-            "bn": bns,
-        }
-        return rec
+            prev = self._prev or {}
+            spars = _as_float(metrics.get("group_sparsity"))
+            prev_spars = prev.get("spars")
+            rec = {
+                "ep": int(ep),
+                "phase": str(phase),
+                "lr": _as_float(lr),
+                "spars": spars,
+                "prev_spars": prev_spars,
+                "spars_delta": (_as_float(spars - prev_spars)
+                                if spars is not None and prev_spars is not None else None),
+                "prune_ratio": _as_float(metrics.get("prune_ratio")),
+                "avg_weight_bit": _as_float(metrics.get("avg_wb")),
+                "overall_compress": _as_float(metrics.get("overall_compress")),
+                "feat": self._feature_stats(feats, prev.get("feat")),
+                "weight": self._weight_stats(weights, prev.get("weight")),
+                "quant_weight": self._quant_stats(qweights, prev.get("quant_weight")),
+                "bn": self._bn_stats(bns, prev.get("bn")),
+            }
+            try:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except Exception as e:
+                self.log("DIAG", f"probe 写入失败: {e}")
+
+            # 控制台只打一行, 重点看 feat rel / quant weight rel / BN
+            parts = []
+            for name in self.layers:
+                s = rec["feat"].get(name, {})
+                if "rel_l2" in s:
+                    parts.append(f"{name}:rel={s['rel_l2']:.3f},cos={s['cos']:.3f}")
+                elif s.get("shape_changed"):
+                    parts.append(f"{name}:shape_changed")
+            w = rec["weight"].get("_all", {})
+            q = rec["quant_weight"]
+            bn = rec["bn"]
+            msg = (f"ep{ep} {phase} spars={spars if spars is not None else 'NA'}"
+                   f"(d={rec['spars_delta'] if rec['spars_delta'] is not None else 'NA'}) "
+                   f"bit={rec['avg_weight_bit'] if rec['avg_weight_bit'] is not None else 'NA'} "
+                   f"| " + " ".join(parts) +
+                   f" | w_rel={w.get('mean_rel', float('nan')):.3f}"
+                   f"(max={w.get('max_rel', float('nan')):.3f})"
+                   f" q_rel={q.get('mean_rel', float('nan')):.3f}"
+                   f" q_chg={q.get('mean_changed_frac', float('nan')):.3f}"
+                   f" | bn_rel={bn.get('mean_rel', float('nan')):.3f}"
+                   f" bn_var={bn.get('var_mean_rel', float('nan')):.3f}")
+            self.log("DIAG", msg)
+
+            self._prev = {
+                "spars": spars,
+                "feat": feats,
+                "weight": weights,
+                "quant_weight": qweights,
+                "bn": bns,
+            }
+            return rec
+        finally:
+            torch.set_rng_state(_rng_cpu)
+            if _rng_cuda is not None:
+                torch.cuda.set_rng_state_all(_rng_cuda)
