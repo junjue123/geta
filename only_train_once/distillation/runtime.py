@@ -548,6 +548,10 @@ class DistillRuntime:
             stats["ramp"] = scale
         if self._ramp_left > 0:
             self._ramp_left -= 1
+        # 机制体检 JSONL(diagnostics.jsonl): 之前只有 _jsonl_on 开关, emit_diag
+        # 从未被调用 -> distill_diag.jsonl 永远不生成, 属于假开关。这里在每步
+        # 统计落齐后调用一次(关闭时 emit_diag 首行即 return, 零开销)。
+        self.emit_diag(self._tw_epoch or 0, self.step, stats)
         return total, stats
 
     def _progress_frac(self):
