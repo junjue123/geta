@@ -548,6 +548,78 @@ class RCAJSController:
         }
 
 
+class BudgetPolicy:
+    """每期剪枝预算策略接口。
+
+    输入: 全局重要度分数 + 已剪组数; 输出: (本期可剪组数 K, 诊断 state)。
+    state 必须含 prune_rate / current_sparsity / delta_p / stability_term /
+    kl_div / early_stop —— 这六个键被 [DACO][RCAJS] 日志与早停判定直接读取,
+    新增策略若缺键会在日志处抛 KeyError(有意为之, 静默缺键比报错更危险)。
+    """
+
+    name = "base"
+
+    def __init__(self, opt):
+        self.opt = opt
+
+    def step(self, scores, pruned_count):
+        raise NotImplementedError
+
+
+class FixedBudgetPolicy(BudgetPolicy):
+    """纯 GETA: 只读预生成的固定预算数组, 完全不碰 RCAJS 闭环。
+
+    baseline 臂必须是这个模式, 否则 exp(-beta*delta_p)/Psi 仍会改写剪枝节奏。
+    """
+
+    name = "fixed"
+
+    def step(self, scores, pruned_count):
+        opt = self.opt
+        K = int(opt.active_num_redundant_groups[opt.curr_pruning_period])
+        state = {
+            "prune_rate": 0.0,
+            "current_sparsity": pruned_count / max(opt.total_num_groups, 1),
+            "delta_p": 0.0, "stability_term": 1.0, "kl_div": 0.0,
+            "early_stop": False,
+        }
+        return K, state
+
+
+class RCAJSBudgetPolicy(BudgetPolicy):
+    """DACO: Lagrangian 闭环决定本期组数。
+
+    K 用"累计目标 - 已剪"而不是 ceil(rate*n): 后者每期向上取整, T 期累积会
+    系统性多剪(实测 60 期里 46 期就触顶, 后 14 期空转)。对"剩余到目标的组数"取小,
+    而不是对固定预算取小, 否则 periods 很大时自适应项被线性预算永久压住。
+    """
+
+    name = "rcajs"
+
+    def step(self, scores, pruned_count):
+        opt = self.opt
+        opt.rcajs.periods_left = max(
+            1, int(getattr(opt, "pruning_periods", 1)) - int(opt.curr_pruning_period))
+        opt.rcajs.total_periods = max(1, int(getattr(opt, "pruning_periods", 1)))
+        state = opt.rcajs.step(num_pruned_groups=pruned_count, score_dist=scores)
+        adaptive_K = opt.rcajs.compute_period_budget_groups(opt.total_num_groups, pruned_count)
+        remain_to_target = max(
+            0, int(opt.total_num_groups * opt.rcajs.target_sparsity) - pruned_count)
+        return int(min(adaptive_K, remain_to_target)), state
+
+
+BUDGET_POLICIES = {"fixed": FixedBudgetPolicy, "rcajs": RCAJSBudgetPolicy}
+
+
+def make_budget_policy(name, opt):
+    cls = BUDGET_POLICIES.get(str(name))
+    if cls is None:
+        raise ValueError(
+            "prune_budget 只能是 %s, got %r" % (sorted(BUDGET_POLICIES), name))
+    return cls(opt)
+
+
+
 class GETA(BaseHybridSparseOptimizer):
     """
     GETA: General and Efficient Training framework that Automates
@@ -863,43 +935,15 @@ class GETA(BaseHybridSparseOptimizer):
             self.curr_pruning_period
         ]
 
-        # 预算模式:
-        #   "fixed" — 纯 GETA: 只用预生成的固定预算数组, 完全不调用 RCAJS。
-        #             baseline 必须是这个模式, 否则 exp(-βΔ)/Ψ 仍会改变剪枝节奏。
-        #   "rcajs" — DACO: 由 Lagrangian 闭环决定本期剪枝组数。
-        budget_mode = getattr(self, "prune_budget", "rcajs")
-
-        if budget_mode == "fixed":
-            curr_active_num_adaptive = curr_active_num_redundant_groups
-            rcajs_state = {
-                "prune_rate": 0.0,
-                "current_sparsity": len(self.pruned_group_idxes) / max(self.total_num_groups, 1),
-                "delta_p": 0.0, "stability_term": 1.0, "kl_div": 0.0,
-                "early_stop": False,
-            }
-        else:
-            self.rcajs.periods_left = max(
-                1, int(getattr(self, "pruning_periods", 1))
-                - int(self.curr_pruning_period))
-            self.rcajs.total_periods = max(
-                1, int(getattr(self, "pruning_periods", 1)))
-            rcajs_state = self.rcajs.step(
-                num_pruned_groups=len(self.pruned_group_idxes),
-                score_dist=global_scores,
-            )
-            # 用 RCAJS 剪枝率计算本次 period 应剪枝的组数
-            # 用"累计目标 - 已剪"而不是 ceil(rate*n): 后者每期向上取整,
-            # T 期累积会系统性多剪(实测 60 期 46 期就触顶, 后 14 期空转)。
-            rcajs_adaptive_K = self.rcajs.compute_period_budget_groups(
-                self.total_num_groups, len(self.pruned_group_idxes))
-            # 对"剩余到目标的组数"取小, 而不是对固定预算取小。
-            # 原先 min(..., fixed) 在 periods 很大时 (每 epoch 一次) 会把
-            # RCAJS 的余弦速率永久压到线性预算上, 自适应项等于失效。
-            remain_to_target = max(
-                0, int(self.total_num_groups * self.rcajs.target_sparsity)
-                - len(self.pruned_group_idxes))
-            curr_active_num_adaptive = min(rcajs_adaptive_K, remain_to_target)
-
+        # 预算模式: 交给策略对象 (fixed=纯 GETA 固定数组 / rcajs=DACO 闭环)。
+        # 新增预算策略 = 在 BUDGET_POLICIES 注册一个类, 这里不再出现第三种分支。
+        budget_mode = str(getattr(self, "prune_budget", "rcajs"))
+        policy = getattr(self, "_budget_policy", None)
+        if policy is None or getattr(policy, "name", "") != budget_mode:
+            policy = make_budget_policy(budget_mode, self)
+            self._budget_policy = policy
+        curr_active_num_adaptive, rcajs_state = policy.step(
+            global_scores, len(self.pruned_group_idxes))
         if rcajs_state["early_stop"]:
             curr_active_num_adaptive = 0
             self.logger.info(
