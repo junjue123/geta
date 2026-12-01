@@ -58,13 +58,17 @@ if (Test-Path $pidFile) {
     Get-Process -Id $oldPid -ErrorAction SilentlyContinue | Stop-Process -Force
     Remove-Item -LiteralPath $pidFile -Force
 }
-$srv = Start-Process -FilePath $py `
-    -ArgumentList "-m","http.server","$Port","--bind","0.0.0.0","--directory","$OutDir" `
-    -PassThru -WindowStyle Hidden `
-    -RedirectStandardOutput (Join-Path $OutDir "server.out") `
-    -RedirectStandardError  (Join-Path $OutDir "server.err")
-$srv.Id | Set-Content -LiteralPath $pidFile -Encoding ascii
-Start-Sleep -Seconds 2
+$logOut = Join-Path $OutDir "server.out"
+$logErr = Join-Path $OutDir "server.err"
+# 用 cmd /c start /b 起服务：直接 Start-Process python 会让调用方（尤其嵌套 powershell.exe）一直等着子进程退出
+$launch = "`"$py`" -m http.server $Port --bind 0.0.0.0 --directory `"$OutDir`" > `"$logOut`" 2> `"$logErr`""
+Start-Process -FilePath "cmd.exe" -ArgumentList "/c","start","/b",$launch -WindowStyle Hidden | Out-Null
+Start-Sleep -Seconds 3
+$conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $conn) { throw "HTTP 服务没起来（端口 $Port 未监听），看 $logErr" }
+$srvPid = $conn.OwningProcess
+$srvPid | Set-Content -LiteralPath $pidFile -Encoding ascii
+Start-Sleep -Seconds 1
 
 $ip = (Get-NetIPAddress -AddressFamily IPv4 |
         Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
@@ -78,7 +82,7 @@ $sizeMB = [math]::Round((Get-Item $bundle).Length / 1MB, 2)
 "branch    : $cur @ $tip"
 "uncommitted files: $dirty（bundle 只含已提交内容）"
 "bundle    : $bundle ($sizeMB MB)"
-"server    : pid=$($srv.Id) listening=$probe"
+"server    : pid=$srvPid listening=$probe"
 "URL       : http://${ip}:$Port/$BundleName"
 "JUNJUE 上执行："
 "  powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\junjueli\geta_push\recv_and_push.ps1 -SowUrl http://${ip}:$Port/$BundleName"
