@@ -38,7 +38,7 @@ DEFAULTS = {
     "diffusion":  "info",     # [DACO][DIFFUSION] 每期一次的 DGD 噪声摘要(每期一条, 不是逐步)
     # 逐步中间量, 默认关
     "decay":      "off",      # [DACO][DECAY] 每 20 步 pre/post_decay/post_gd
-    "grad":       "off",      # 冗余组梯度清零前后
+    "grad":       "info",     # 每期一条 grad_norm mean/max 摘要; 逐步需 log_grad_norm_every>0
     "quant_step": "off",      # d_quant 每步值
     "eps":        "off",      # ε-球逐步进度
     "teacher":    "off",      # 教师取样逐样本细节

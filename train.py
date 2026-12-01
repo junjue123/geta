@@ -110,9 +110,10 @@ _PENDING = []   # 日志文件尚未打开时先缓存, 开档后按序补打
 # 所以在入队前按 tag 短路。默认档位见 only_train_once/utils/log_switches.py。
 _LOG_TAG_SWITCH = {
     "PHI": "phi", "BIT": "bit", "PRUNE": "prune", "BN": "bn",
-    "DISTILL": "distill", "DACF": "dacf",
+    "DISTILL": "distill", "DACF": "dacf", "GRAD": "grad",
 }
 _LOG_SW_ON = None   # 惰性绑定 log_switches.on, 未初始化时不过滤
+_GN_ACC = []        # 每期 grad_norm 抽样(审计 2.4b): 见 train_one_epoch 末尾摘要
 
 
 def open_log(path):
@@ -1243,6 +1244,9 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
     # 分项计时: GETA_PROFILE=1 时每 100 步打一行, 用来看清"耗时到底花在哪"。
     # 只在显式开启时同步 CUDA, 否则不付这个代价。
     use_prof = os.environ.get("GETA_PROFILE") == "1"
+    # 审计 2.4b: grad_norm 抽样节奏(clip 关闭时生效), 逐步日志仍由 log_grad_every 控制
+    _GN_EVERY = int(log_grad_every) if (log_grad_every and int(log_grad_every) > 0) else 20
+    _GN_ACC.clear()
     prof = {k: 0.0 for k in ("data", "fwd", "extra", "bwd", "opt", "proj")}
     t_last = time.perf_counter()
 
@@ -1326,20 +1330,26 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
         if use_amp and max_grad_norm > 0.0:
             scaler.unscale_(opt)
         if max_grad_norm > 0.0:
+            # clip 打开的路径: clip_grad_norm_ 返回的是"裁剪前"的全局范数, 顺手留档, 零额外开销
             _gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
+            _GN_ACC.append(float(_gn))
             if log_grad_every and bi % int(log_grad_every) == 0:
                 stats["grad_norm"] = float(_gn)
                 _log("GRAD", "[DACO][GRAD] ep%d step%d grad_norm=%.4f clip=%.1f" %
                      (epoch, bi, float(_gn), float(max_grad_norm)))
-        elif log_grad_every and bi % int(log_grad_every) == 0:
+        elif bi % _GN_EVERY == 0:
+            # clip 关闭: 按 _GN_EVERY 抽样算一次全局范数(默认 20 步一次, resnet20 约 1ms),
+            # 只为回答"这期梯度有没有跑飞", 不参与任何决策。
             _gn = 0.0
             for _gp in model.parameters():
                 if _gp.grad is not None:
                     _gn += float(_gp.grad.detach().pow(2).sum())
             _gn = _gn ** 0.5
-            stats["grad_norm"] = _gn
-            _log("GRAD", "[DACO][GRAD] ep%d step%d grad_norm=%.4f (no clip)" %
-                 (epoch, bi, _gn))
+            _GN_ACC.append(_gn)
+            if log_grad_every and bi % int(log_grad_every) == 0:
+                stats["grad_norm"] = _gn
+                _log("GRAD", "[DACO][GRAD] ep%d step%d grad_norm=%.4f (no clip)" %
+                     (epoch, bi, _gn))
         if use_amp:
             scaler.step(opt)
             scaler.update()
@@ -1462,6 +1472,11 @@ def train_one_epoch(model, opt, loader, criterion, device, epoch, scheduler,
         except Exception as _e:
             print("    [TIMELINE] 汇总失败: %r" % (_e,), flush=True)
 
+    if _GN_ACC:
+        _gn_mean = sum(_GN_ACC) / len(_GN_ACC)
+        _log("GRAD", "[DACO][GRAD] ep%d gnorm mean=%.3f max=%.3f n=%d%s" %
+             (epoch, _gn_mean, max(_GN_ACC), len(_GN_ACC),
+              (" clip=%.1f" % float(max_grad_norm)) if max_grad_norm > 0.0 else " no-clip"))
     return total_loss / total, correct / total
 
 
