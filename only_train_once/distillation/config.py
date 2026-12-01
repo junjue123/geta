@@ -132,6 +132,10 @@ DISTILL_DEFAULTS = {
         # dec 的显式系数(1.0 = 历史行为)。PG 目标无上界: CIFAR 实测 dec -0.38 -> -11.6,
         # grad_norm 3.0 -> 54.5, 四臂全崩; 小模型/高 lr 上应取 0.05~0.1。
         "dec_lambda": 1.0,
+        # B12(12-02 审计): dec 求梯度的目标位。label = 历史口径(真类 log p(y));
+        # fixed_ref/hybrid_ref 下负优势会压低 p(y), 等于在难样本上教模型更错。
+        # pred = 策略梯度正确口径(视图预测的类 log p(pred)), 判对时两者逐位相同。
+        "dec_target": "label",
         "reward": {
             "correctness": True,         # r += 1[pred==y]
             "teacher_agreement": 1.0,    # lambda_T: T_cf 认可度(主密集项)
@@ -429,6 +433,7 @@ ENUMS = {
     "teacher.cf.implement": ["shadow", "none"],
     "decision.severity": ["light", "mid", "heavy"],
     "decision.view_bn": ["eval", "batch"],
+    "decision.dec_target": ["label", "pred"],
     "decision.advantage.mode": ["positive", "signed", "fixed_ref", "hybrid_ref"],
     "decision.mode": ["pg", "soft_distill"],
     "decision.group_mode": ["augment", "teacher"],

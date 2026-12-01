@@ -72,6 +72,7 @@ class PGDecisionTerm(DecisionTerm):
 
         corr, t_ag, k_ag, marg, kls = [], [], [], [], []
         logps = []
+        logps_pred = []
         # M2 / ConsistRoll(arXiv 2606.29812): 一致性奖励必须是"同判 ∧ 两边都判对"的合取。
         # plain 口径下 1[与干净视图同判] 在"干净视图也错"时会白送奖励,
         # 于是"一致地错"构成退化最优; conjunctive 把这一支门控掉。
@@ -81,8 +82,12 @@ class PGDecisionTerm(DecisionTerm):
         for gi in range(G):
             out_s = out_all[gi]
             pred_s = out_s.argmax(1)
-            logps.append(F.log_softmax(out_s, dim=1).gather(
-                1, y.view(-1, 1)).squeeze(1))
+            # B12(12-02 审计): 同一次 log_softmax 取两个目标位:
+            #   logps      —— 真类 log p(y), dec_target=label 的历史口径
+            #   logps_pred —— 视图自己预测的类 log p(pred), 策略梯度的正确口径
+            _ls = F.log_softmax(out_s, dim=1)
+            logps.append(_ls.gather(1, y.view(-1, 1)).squeeze(1))
+            logps_pred.append(_ls.gather(1, pred_s.view(-1, 1)).squeeze(1))
             corr.append((pred_s == y).float().detach())
             # 连续形态: 正确类 logit 与"其它类最大 logit"之差(组内可比), detach 不进梯度
             _y1 = y.view(-1, 1)
@@ -200,7 +205,12 @@ class PGDecisionTerm(DecisionTerm):
         if bool(d["advantage"].get("boundary_only", False)):
             adv = adv * _mixed.unsqueeze(1)
 
-        LP = torch.stack(logps, dim=1)                      # [B, G]
+        LP = torch.stack(logps, dim=1)                      # [B, G] 真类 log p(y)
+        if str(d.get("dec_target", "label")) == "pred":
+            # B12(12-02 审计): 判对时 p(pred)==p(y) 逐位相同, 只有判错的视图不同。
+            # 参考点/hybrid 下负优势压 p(y) 会在难样本上放大错误; p(pred) 变成
+            # "压低错误类的概率", 与策略梯度推导一致。
+            LP = torch.stack(logps_pred, dim=1)
         if adv_mode == "positive":
             # §23 的最终形式: 只对正优势项加权, 等价于 -\frac1{|P|}\sum (A_i)_+\log p
             w = F.relu(adv)
@@ -279,11 +289,18 @@ class PGDecisionTerm(DecisionTerm):
             else:
                 rt._adv_neg_streak = 0
             if rt._adv_neg_streak >= 3:
-                rt.log("DISTILL",
-                         "[WARN] adv_pos 连续 %d 个采样点 <0.5 (当前 %.4f): "
-                         % (rt._adv_neg_streak, _ap)
-                         + "优势已大面积转负, 最小化 dec 正在压低正确类概率; "
-                           "建议 advantage.mode 切 hybrid_ref 或回组内中心化")
+                if str(d.get("dec_target", "label")) == "pred":
+                    # dec_target=pred: 负优势作用在错误类的 log p, 是正确语义, 只报量不报警
+                    rt.log("DISTILL",
+                             "[INFO] adv_pos 连续 %d 个采样点 <0.5 (当前 %.4f): "
+                             % (rt._adv_neg_streak, _ap)
+                             + "dec_target=pred, 负优势压低的是错误类概率, 不损真类")
+                else:
+                    rt.log("DISTILL",
+                             "[WARN] adv_pos 连续 %d 个采样点 <0.5 (当前 %.4f): "
+                             % (rt._adv_neg_streak, _ap)
+                             + "优势已大面积转负, 最小化 dec 正在压低正确类概率; "
+                               "建议 advantage.mode 切 hybrid_ref 或 dec_target: pred")
         if rw_mode == "ranked":
             # 排到第一的视图本身判对了吗(排序质量, 不是最终精度)
             _ti = rank_score.argmax(dim=1).view(-1, 1)
