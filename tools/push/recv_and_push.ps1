@@ -30,9 +30,9 @@ if (-not (Test-Path $WorkDir)) { New-Item -ItemType Directory -Force -Path $Work
 $bundle = Join-Path $WorkDir "incoming.bundle"
 $repo   = Join-Path $WorkDir "repo"
 
-# 1) 下载 bundle
+# 1) 下载 bundle（WebClient 比 Invoke-WebRequest 快很多，13MB 局域网 1s 内）
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-Invoke-WebRequest -Uri $SowUrl -OutFile $bundle -TimeoutSec 120 -UseBasicParsing
+(New-Object System.Net.WebClient).DownloadFile($SowUrl, $bundle)
 $sw.Stop()
 "DOWNLOAD ok bytes=$((Get-Item $bundle).Length) sec=$([math]::Round($sw.Elapsed.TotalSeconds, 2))"
 
@@ -84,14 +84,15 @@ if ($remoteTip) {
 if ($DryRun) { "DRYRUN，未推送"; return }
 
 # 5) 推送
-# git 把进度信息写 stderr，$ErrorActionPreference=Stop 时会被当成异常把脚本中断（推送其实已经成功），
-# 所以这里临时放宽成 Continue，再只看 exit code。
-$oldEA = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-$pushOut = (& git -C $repo push $RemoteName $Branch 2>&1 | Out-String)
+# git 把进度写 stderr；在 PowerShell 里 2>&1 会变成 ErrorRecord，$ErrorActionPreference=Stop 时
+# 会把脚本直接中断（而推送其实已经成功）。这里把 stderr 落到文件，只看 exit code。
+$errFile = Join-Path $WorkDir "push.stderr.txt"
+& git -C $repo push $RemoteName $Branch 2> $errFile | ForEach-Object { $_ }
 $pushCode = $LASTEXITCODE
-$ErrorActionPreference = $oldEA
-$pushOut.Trim() -split "`r?`n" | ForEach-Object { $_ }
+if (Test-Path $errFile) {
+    (Get-Content -LiteralPath $errFile -Raw) -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { "  | $_" }
+    Remove-Item -LiteralPath $errFile -Force
+}
 if ($pushCode -ne 0) { throw "git push 失败（凭据或网络问题），exit=$pushCode" }
 
 # 6) 复核
