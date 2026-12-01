@@ -84,8 +84,15 @@ if ($remoteTip) {
 if ($DryRun) { "DRYRUN，未推送"; return }
 
 # 5) 推送
-& git -C $repo push $RemoteName $Branch 2>&1 | ForEach-Object { $_ }
-if ($LASTEXITCODE -ne 0) { throw "git push 失败（凭据或网络问题）" }
+# git 把进度信息写 stderr，$ErrorActionPreference=Stop 时会被当成异常把脚本中断（推送其实已经成功），
+# 所以这里临时放宽成 Continue，再只看 exit code。
+$oldEA = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$pushOut = (& git -C $repo push $RemoteName $Branch 2>&1 | Out-String)
+$pushCode = $LASTEXITCODE
+$ErrorActionPreference = $oldEA
+$pushOut.Trim() -split "`r?`n" | ForEach-Object { $_ }
+if ($pushCode -ne 0) { throw "git push 失败（凭据或网络问题），exit=$pushCode" }
 
 # 6) 复核
 $afterLine = (& git -C $repo ls-remote $RemoteName "refs/heads/$Branch" | Select-Object -First 1)
