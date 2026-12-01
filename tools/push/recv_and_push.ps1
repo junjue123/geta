@@ -84,18 +84,12 @@ if ($remoteTip) {
 if ($DryRun) { "DRYRUN，未推送"; return }
 
 # 5) 推送
-# git 把进度写 stderr；在 PowerShell 里 stderr 会变成 ErrorRecord，$ErrorActionPreference=Stop 时
-# 会把脚本直接中断（而推送其实已经成功）。这里：stderr 重定向到文件 + 临时放宽成 Continue，只看 exit code。
-$errFile = Join-Path $WorkDir "push.stderr.txt"
-$oldEA = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-& git -C $repo push $RemoteName $Branch 2> $errFile | ForEach-Object { $_ }
+# 交给 cmd 执行：cmd 自己把 git 的 stderr 并进 stdout，PowerShell 就不会把进度行当成 ErrorRecord
+# （否则 $ErrorActionPreference=Stop 会在推送成功之后把脚本中断）。
+$pushLine = "git -C `"$repo`" push $RemoteName $Branch 2>&1"
+$pushOut = (& cmd.exe /c $pushLine | Out-String)
 $pushCode = $LASTEXITCODE
-$ErrorActionPreference = $oldEA
-if (Test-Path $errFile) {
-    (Get-Content -LiteralPath $errFile -Raw) -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { "  | $_" }
-    Remove-Item -LiteralPath $errFile -Force
-}
+$pushOut.Trim() -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { "  | $_" }
 if ($pushCode -ne 0) { throw "git push 失败（凭据或网络问题），exit=$pushCode" }
 
 # 6) 复核
