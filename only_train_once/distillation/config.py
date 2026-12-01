@@ -654,10 +654,13 @@ def validate(cfg):
         if flat["decision.group_size"] > 32:
             raise DistillConfigError("decision.group_size 过大(>32), 单步成本不可接受")
         # group_mode=teacher 时组内成员是教师, reward 三路完全不参与 -> 不做这两条交叉校验
+        _dmode = str(flat.get("decision.mode", "pg"))
         if str(flat["decision.group_mode"]) == "teacher":
             if flat["decision.teacher_group.min_teachers"] < 2:
                 raise DistillConfigError(
                     "decision.teacher_group.min_teachers 至少为 2(组内无分歧则无优势)")
+        elif _dmode == "soft_distill":
+            pass  # 软蒸馏只算 KL, reward/advantage 整块不参与, 不做这两条交叉校验
         elif flat["decision.reward.teacher_agreement"] > 0 and not flat["teacher.cf.enabled"]:
             raise DistillConfigError(
                 "reward.teacher_agreement>0 需要 teacher.cf.enabled=true: "
