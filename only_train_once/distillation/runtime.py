@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from .teachers import TeacherPool
 from .views import SUPPORTED, make_views, view_diversity
 from ..quantization.quant_layers import quant_bypass
+from .terms import FEATURE_TERMS, TapContext, get_feature_term
 
 
 class _TapCapture:
@@ -1250,12 +1251,14 @@ class DistillRuntime:
             stats["ref_beta"] = beta_eff
         return loss, stats
 
-    # ---- 表征层: 特征蒸馏（chan_kl / attention / mgd / rkd） ----
+    # ---- 表征层: 特征蒸馏（注册表见 terms.FEATURE_TERMS） ----
     def _feature_loss(self, X, ce_ref=None):
-        mode = self._feature_mode
-        if mode == "chan_kl":
-            return self._feature_loss_chan_kl(X)
-        return self._feature_loss_v2(X, mode, ce_ref=ce_ref)
+        # 分发只认注册表: 新增一种特征蒸馏 = 写 FeatureTerm 子类 + 注册一行,
+        # 不再往这里加 if/elif。multi_teacher=0 的 term 走单教师编排器。
+        term = get_feature_term(self._feature_mode)
+        if term.multi_teacher:
+            return self._feature_loss_v2(X, term, ce_ref=ce_ref)
+        return self._feature_loss_chan_kl(X, term)
 
     def _s2h_loss(self, X, ce_ref, phase=None):
         """F6: soft(关 fake-quant) -> hard(量化) 的特征一致性。
@@ -1463,8 +1466,9 @@ class DistillRuntime:
             self._tw_cache = dict(self._tw_ema_scores)
         return float(self._tw_cache.get(ep, 0.0))
 
-    def _feature_loss_v2(self, X, mode, ce_ref=None):
-        """attention / mgd / rkd 的共用前向与逐层分支。"""
+    def _feature_loss_v2(self, X, term, ce_ref=None):
+        """多教师 + 全局重标定的共用编排；逐 tap 的算法由 term.tap_loss 决定。"""
+        feat_term = get_feature_term(term)
         f = self.cfg["feature"]
         names = list(f["taps"])
         taps_s = _TapCapture(self.model, names)
@@ -1495,7 +1499,7 @@ class DistillRuntime:
             fs = feats_s[n]
             if fs.dim() != 4:
                 self._warn_once(f"bad_dim_{n}",
-                                f"tap '{n}' 维度 {tuple(fs.shape)} 不是 4D, 当前 {mode} 跳过")
+                                f"tap '{n}' 维度 {tuple(fs.shape)} 不是 4D, 当前 {feat_term.name} 跳过")
                 continue
             scores, terms, losses_by_ep = [], [], {}
             fts = []
@@ -1503,16 +1507,9 @@ class DistillRuntime:
                 ft = feats_t[n].detach()
                 if ft.dim() != 4:
                     continue
-                if mode == "attention":
-                    term = self._attention_loss(fs, ft, f["attention"])
-                elif mode == "mgd":
-                    term = self._mgd_loss(n, fs, ft, f["mgd"],
-                                          key_suffix=str(ep),
-                                          role=self._mgd_role(ep))
-                elif mode == "rkd":
-                    term = self._rkd_loss(fs, ft, f["rkd"])
-                else:
-                    raise RuntimeError(f"未知 feature.mode={mode!r}")
+                term, _tst = feat_term.tap_loss(
+                    fs, ft, f[feat_term.cfg_key],
+                    TapContext(self, n, ep=ep, key_suffix=str(ep)))
                 if term is None:
                     continue
                 scores.append(self._tw_score(ep, fs.detach(), ft)
@@ -1662,33 +1659,9 @@ class DistillRuntime:
         return loss, fstats
 
     def _attention_loss(self, fs, ft, cfg):
-        """空间 attention：通道维聚合 -> 每样本归一化 -> MSE。"""
-        a = cfg["attention"] if "attention" in cfg else cfg
-        p = float(a.get("p", 2.0))
-        norm = str(a.get("norm", "l2"))
-        loss_type = str(a.get("loss", "mse"))
-
-        def _map(x):
-            m = x.abs().pow(p).sum(dim=1, keepdim=True)   # [B,1,H,W]
-            if m.shape[-2:] != fs.shape[-2:]:
-                m = F.interpolate(m, size=fs.shape[-2:], mode="bilinear",
-                                  align_corners=False)
-            if norm == "mean":
-                m = m / (m.mean(dim=(1, 2, 3), keepdim=True) + 1e-8)
-            else:
-                m = m / (m.flatten(1).norm(dim=1).view(-1, 1, 1, 1) + 1e-8)
-            return m
-
-        ms = _map(fs)
-        with torch.no_grad():
-            mt = _map(ft)
-            if mt.shape[-2:] != ms.shape[-2:]:
-                mt = F.interpolate(mt, size=ms.shape[-2:], mode="bilinear",
-                                   align_corners=False)
-        if loss_type == "smooth_l1":
-            return F.smooth_l1_loss(ms, mt)
-        return F.mse_loss(ms, mt)
-
+        """兼容薄壳: 实现已搬到 terms.AttentionTerm.tap_loss。"""
+        return get_feature_term("attention").tap_loss(
+            fs, ft, cfg, TapContext(self, "attention"))[0]
     def _mgd_role(self, ep):
         """教师的角色名, 用作 generator 的稳定 key(dense 不变, nearest/random 每期换)。"""
         if ep is None:
@@ -1738,179 +1711,16 @@ class DistillRuntime:
         return alive.view(1, -1, 1, 1)
 
     def _mgd_loss(self, name, fs, ft, cfg, key_suffix="", role=None):
-        """MGD：遮住学生特征，用训练期 generator 重建教师完整特征。"""
-        c = int(fs.shape[1])
-        tc = int(ft.shape[1])
-        if fs.shape[-2:] != ft.shape[-2:]:
-            ft = F.interpolate(ft, size=fs.shape[-2:], mode="bilinear",
-                               align_corners=False)
-        persist = str(cfg.get("persist", "epoch"))
-        loss_type = str(cfg.get("loss", "mse"))
-        # persist=epoch(历史行为): generator 绑教师 epoch, nearest/random 每期一换
-        #   就等于每期新建一套随机初始化的 generator -> 每期开头 raw loss 甩 3~5 倍。
-        # persist=role: 绑教师角色, 角色不变则 generator 跨期延续, 冲击消失, 且
-        #   _mgd_gens 不再随 epoch 无限增长(旧实现在 60 期里攒到 3*60*taps 个)。
-        suffix = str(key_suffix) if persist == "epoch" else str(role or key_suffix)
-        key = (name, c, tc, fs.shape[-2], fs.shape[-1], fs.device, suffix)
-        gen = self._mgd_gens.get(key)
-        if gen is None:
-            layers = [
-                nn.Conv2d(c, c, 3, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(c, c, 3, padding=1),
-            ]
-            if tc != c:
-                # 结构化剪枝后 teacher/student 通道数不同: 末尾加 1x1 适配,
-                # 否则 MSE 的两个张量通道数对不上。
-                layers.append(nn.Conv2d(c, tc, 1))
-            gen = nn.Sequential(*layers).to(fs.device)
-            self._mgd_gens[key] = gen
-            self._mgd_opts[key] = torch.optim.Adam(gen.parameters(), lr=float(cfg["lr"]))
-            self.log("DISTILL", f"MGD generator 初始化: {name} C={c}->{tc} "
-                                f"HxW={tuple(fs.shape[-2:])} key={suffix} "
-                                f"loss={loss_type} persist={persist}")
-        if not hasattr(self, "_mgd_dom_warn"):
-            self._mgd_dom_warn = set()
-        ratio = float(cfg["mask_ratio"])
-        # domain=alive: 只在"存活通道域"内采样遮挡并计算损失。被剪死的通道在学生侧
-        # 恒为 0, 教师侧因 BN 仿射并不为 0, 全图 mse 因此持续惩罚剪枝本身(见
-        # _mgd_mse docstring); partial 想免罚但 clamp(t-s,0) 对死通道恒正, 落空。
-        # alive 由 tap 对应 conv2 的权重范数反推, 教师特征同域置零, 分母取存活元素数。
-        # full=历史口径, 行为不变。
-        _dom = str(cfg.get("domain", "full") or "full").lower()
-        alive = None
-        if _dom == "alive":
-            alive = self._tap_alive_mask(name, c, fs)
-            if alive is None and (name, suffix) not in self._mgd_dom_warn:
-                self._mgd_dom_warn.add((name, suffix))
-                self.log("DISTILL", f"domain=alive 但 {name} 取不到存活掩码, 退回 full")
-        mask_mode = str(cfg.get("mask_mode", "random") or "random").lower()
-        if mask_mode == "pruned":
-            # F8: 把"被剪掉的通道"整组置零, 不足部分随机补足到 ratio。
-            # 剪枝通道的 conv 权重恒为 0(commit 后置零, 量化不改变 0), 所以不用把
-            # DACO 的 group mask 跨模块传进来 —— 直接从 tap 对应 conv2 的权重反推。
-            alive = self._tap_alive_mask(name, c, fs)
-            if alive is not None:
-                dead_frac = 1.0 - float(alive.mean())
-                extra = ratio - dead_frac
-                if extra > 0:
-                    keep_p = 1.0 - extra / max(float(alive.mean()), 1e-6)
-                    rnd = (torch.rand_like(fs) < keep_p).float()
-                    mask = alive * rnd
-                else:
-                    mask = alive
-            else:
-                mask = (torch.rand_like(fs) >= ratio).float()
-        else:
-            if alive is not None:
-                # 存活域内的逐元素遮挡: 死通道整列不参与, 存活元素按 ratio 遮挡
-                mask = alive * (torch.rand_like(fs) >= ratio).float()
-            else:
-                mask = (torch.rand_like(fs) >= ratio).float()
-        # domain=alive: 教师侧同域置零, 死通道不再是重建目标; 分母取存活元素数。
-        # dead_weight>0(软权重): 死通道不整列排除, 只给 dead_weight 的监督权重且教师目标
-        # 保持原值(不置零), 用来把"排除死通道"这个想法本身与"硬排除"这个操作分开。
-        _dw = float(cfg.get("dead_weight", 0.0) or 0.0)
-        if alive is not None and tc == c:
-            if _dw > 0:
-                _w = alive + _dw * (1.0 - alive)
-                ft_d = ft
-            else:
-                _w = alive
-                ft_d = ft * alive
-        else:
-            _w = None
-            ft_d = ft
-        # 分母必须带 batch 维: 分子是 ((rec-ft_d)**2 * alive).sum() (对 B*C*H*W 求和),
-        # 只除 alive*H*W 会恰好把该项放大 B 倍(B=128 时 feat_layer2 0.2732->34.9701,
-        # 与 full 逐位吻合, feat_scale 0.0625->0.0005)。梯度上 scale=tr*ce/raw 能把 B
-        # 抵消, 但 raw/per-tap 读数与 scale_guard、tap_norm 的阈值都按 full 的全维均值口径
-        # 标定, 跨 tap 的 EMA 与 ref_floor 会因此失配, 故按 B*alive*H*W 归一。
-        _den = (float(fs.shape[0]) * float(_w.sum())
-                * float(fs.shape[-2] * fs.shape[-1])
-                if _w is not None else 0.0)
-        alive_t = _w if _den > 0 else None
-        # 先只更新 generator（学生特征 detach），再把 generator 放回学生图里，
-        # 避免同一次 backward 同时累计学生和 generator 的梯度。
-        s_det = fs.detach() * mask
-        rec_det = gen(s_det)
-        # generator 恒用原始 MSE: 它要学的是"重建教师", 与方向无关。若这里也用 partial,
-        # 一旦随机初始化让重建值整体高于教师, g_loss 恒为 0 -> 生成器不更新 -> 重建值
-        # 继续高于教师 -> 学生项也恒 0。实测(F9 首跑 ep1 step0/100/200/300):
-        # feat_layer2=feat_layer3=0.0000, feat_scale 撞 1000 上限, 特征项整段空转。
-        # 所以 partial 只作用在学生项。
-        g_loss = ((((rec_det - ft_d) ** 2) * alive_t).sum() / max(_den, 1.0)
-                  if _den > 0 else F.mse_loss(rec_det, ft))
-        opt = self._mgd_opts[key]
-        opt.zero_grad(set_to_none=True)
-        g_loss.backward()
-        opt.step()
-        rec = gen(fs * mask)
-        if _den > 0 and (name, suffix) not in getattr(self, "_mgd_dom_dbg", set()):
-            if not hasattr(self, "_mgd_dom_dbg"):
-                self._mgd_dom_dbg = set()
-            self._mgd_dom_dbg.add((name, suffix))
-            _num = float((((rec - ft_d) ** 2) * alive_t).sum())
-            self.log("DISTILL",
-                     f"domain=alive {name} alive_ratio={float(alive.mean()):.3f} "
-                     f"den={_den:.1f} num={_num:.3f} "
-                     f"out={_num / max(_den, 1.0):.5f} "
-                     f"fs_absmean={float(fs.abs().mean()):.4f} "
-                     f"ft_absmean={float(ft.abs().mean()):.4f}")
-        if _den > 0 and loss_type == "mse":
-            out = (((rec - ft_d) ** 2) * alive_t).sum() / max(_den, 1.0)
-        else:
-            out = self._mgd_mse(rec, ft_d, loss_type)
-        # 相对化(opt-in, mgd.norm=energy): 裸 MSE 的量级随压缩进程漂 3~4 个数量级,
-        # 全局重标定只能把"占比"钉在 target, 乘数会被压到 1e-4 级 -> 该项事实空转
-        # (ema 臂 ep2-11: feat_layer3 raw 0.14->5410, feat_scale 0.15->0.0000, val 低 1.5~2pt)。
-        # 除以教师能量后量级恒 O(1), 与 s2h 侧已有做法(term = mse / soft.pow(2).mean())对齐。
-        _nm = str(cfg.get("norm", "none") or "none").lower()
-        if _nm == "energy":
-            _den = float(ft.pow(2).mean().detach())
-            out = out / (torch.as_tensor(_den, device=out.device) + 1e-6)
-        # sat_clip(默认 0=关): 相对化后距离饱和(两特征近正交, term->1)时梯度恒定,
-        # 会把量化权重反复推过 8bit 栅格(s2h ep5: term 0.99 恒定 -> w_rel max 10.3,
-        # val 0.8486->0.5685)。clamp 到上限后超界处梯度为 0, 等于不再施加推力。
-        _sc = float(cfg.get("sat_clip", 0.0) or 0.0)
-        if _sc > 0:
-            out = torch.clamp(out, max=_sc)
-        if loss_type == "partial":
-            # 空转护栏: 学生项恒 0 时这条臂等于没有特征蒸馏, 不能按"有效"记。
-            zk = (name, suffix)
-            if float(out.detach()) < 1e-6:
-                cnt = self._mgd_zero.get(zk, 0) + 1
-                self._mgd_zero[zk] = cnt
-                if cnt == 50:
-                    self.log("DISTILL",
-                             f"MGD partial 在学生项连续 50 步为 0 ({name}): "
-                             "重建值整体高于教师, 特征项空转, 本臂不能按'有效'记")
-            else:
-                self._mgd_zero[zk] = 0
-        return out
-
+        """兼容薄壳: 实现已搬到 terms.MGDTerm.tap_loss。"""
+        ctx = TapContext(self, name, key_suffix=key_suffix)
+        if role is not None:
+            ctx._role = role
+        return get_feature_term("mgd").tap_loss(fs, ft, cfg, ctx)[0]
     def _rkd_loss(self, fs, ft, cfg):
-        """RKD：只匹配样本间距离/角度，天然不要求通道数一致。"""
-        b = fs.shape[0]
-        if b < 2:
-            self._warn_once("rkd_b1", "RKD 需要 batch>=2，当前跳过")
-            return None
-        vs = fs.flatten(1)
-        vt = ft.flatten(1)
-        vs = F.normalize(vs, dim=1)
-        vt = F.normalize(vt, dim=1)
-        if cfg.get("distance") == "angle":
-            ss = vs @ vs.t()
-            tt = vt @ vt.t()
-            return F.smooth_l1_loss(ss, tt.detach())
-        ds = torch.cdist(vs, vs)
-        dt = torch.cdist(vt, vt)
-        # 用 batch 内平均距离归一化，消除教师/学生特征尺度差。
-        ds = ds / (ds.mean() + 1e-8)
-        dt = dt / (dt.mean() + 1e-8)
-        return F.smooth_l1_loss(ds, dt.detach())
-
-    def _feature_loss_chan_kl(self, X):
+        """兼容薄壳: 实现已搬到 terms.RKDTerm.tap_loss。"""
+        return get_feature_term("rkd").tap_loss(
+            fs, ft, cfg, TapContext(self, "rkd"))[0]
+    def _feature_loss_chan_kl(self, X, term=None):
         f = self.cfg["feature"]
         names = list(f["taps"])
         taps_s = _TapCapture(self.model, names)
@@ -1932,34 +1742,14 @@ class DistillRuntime:
         loss = None
         per = {}
         kept = []          # [(name, 逐通道分布)], 用来查重
+        ck_term = get_feature_term("chan_kl") if term is None else get_feature_term(term)
         for n in common:
-            ps = self._chan_dist(feats_s[n])
-            # P0: 去重 tap。resnet20 是 layer3 -> avg_pool2d(8,8) -> linear, 而
-            # _chan_dist 对 4D 特征按空间均值降到逐通道分布, 于是
-            # avg_pool 的 tap 恰好等于 layer3 的空间均值(实测两者 KL 完全相同
-            # 0.1020/0.1020、0.0960/0.0960), 等于 layer3 被 alpha 计了两次。
-            dup = None
-            for m, ps_m in kept:
-                if ps.shape == ps_m.shape and torch.allclose(
-                        ps.detach(), ps_m.detach(), atol=1e-6, rtol=1e-4):
-                    dup = m
-                    break
-            if dup is not None:
-                self._warn_once(f"dup_{n}",
-                                f"tap '{n}' 与 '{dup}' 的逐通道分布完全相同, 已去重"
-                                f"(否则同一个量被 alpha 计两次); 建议从 feature.taps 删掉一个")
+            t, st = ck_term.tap_loss(feats_s[n], feats_t[n], f,
+                                     TapContext(self, n, kept=kept))
+            if t is None:
                 continue
-            kept.append((n, ps))
-            with torch.no_grad():
-                pt = self._chan_dist(feats_t[n])
-            if f["divergence"] == "forward":
-                kl = F.kl_div(torch.log(ps + 1e-8), pt, reduction="batchmean")
-            else:
-                kl = F.kl_div(torch.log(pt + 1e-8), ps, reduction="batchmean")
-            w = self._tap_weight(n, f["budget"])
-            term = f["alpha"] * w * kl
-            loss = term if loss is None else loss + term
-            per[n] = float(kl.detach())
+            loss = t if loss is None else loss + t
+            per.update(st)
         return loss, {f"feat_{k}": v for k, v in per.items()}
 
     @staticmethod
