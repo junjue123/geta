@@ -23,7 +23,8 @@ import torch.nn.functional as F
 from .teachers import TeacherPool
 from .views import SUPPORTED, make_views, view_diversity
 from ..quantization.quant_layers import quant_bypass
-from .terms import FEATURE_TERMS, TapContext, get_feature_term
+from .terms import (FEATURE_TERMS, WEIGHT_TERMS, TapContext,
+                    get_feature_term, get_weight_term)
 
 
 class _TapCapture:
@@ -477,66 +478,16 @@ class DistillRuntime:
                 if s2h is not None:
                     total = s2h if total is None else total + s2h
 
-        # W3 软球: 越界量用平方惩罚回拉(而不是每步事后硬投影)。相对化后再平方,
-        # 所以与张量范数量级无关; 只有超出 eps 的部分产生梯度, 界内不受影响。
+        # 权重层球惩罚(W3 软球 / W4 量化球): 实现见 terms.SoftBallTerm /
+        # QuantGridTerm; hard 模式不加惩罚(它是 opt.step() 后的事后投影)。
         _w = self.cfg["weight"]
-        if _w["enabled"] and _w.get("mode", "hard") == "soft" and self.anchor:
-            _eps = float(_w["epsilon0"])
-            _beta = float(_w.get("soft_beta", 0.05))
-            _an = self._anchor_norm_t
-            # 相对越界量对小范数张量没有意义(||a||~1e-4 时 limit=5e-6, 一点漂移
-            # 就让比值上千, 平方后直接把 loss 打成 NaN)。所以只约束 ||a||>1e-3 的张量,
-            # 并把比值 clamp 到 [0,3], 再**取均值**而不是求和 —— 与张量个数、范数量级解耦。
-            _valid = _an > 1e-3
-            _dn = torch.stack(torch._foreach_norm([p - a for p, a in self._pairs], 2.0))
-            # 与硬投影同一条判据: 结构被剪枝改过(nnz 变了)的张量不算"漂移",
-            # 惩罚它等于把剪枝撤销(joint 段每步会误伤 ~43 个张量)。
-            _nnz = torch.stack([torch.count_nonzero(p).double() for p, _ in self._pairs])
-            _valid = _valid & (_nnz == self._anchor_nnz_t)
-            _limit = (_eps * _an).clamp(min=1e-12)
-            _rel = (_dn / _limit - 1.0).clamp(min=0.0, max=3.0)
-            _rel = torch.where(_valid, _rel, torch.zeros_like(_rel))
-            _denom = _valid.sum().clamp(min=1).to(_rel.dtype)
-            pen = _beta * (_rel * _rel).sum() / _denom
-            stats["w_soft"] = float(pen.detach())
-            _ratio = torch.where(_valid, _dn / _an.clamp(min=1e-12), torch.zeros_like(_dn))
-            stats["w_rel_p90"] = float(torch.quantile(_ratio, 0.9)) if _ratio.numel() >= 2 else 0.0
-            total = pen if total is None else total + pen
-
-        # W4 量化球: 罚"潜在权重离 8bit 量化格点有多远"。STE 只把梯度直通过去,
-        # 对"权重漂到格点之间"没有任何约束; 这里直接罚 |w - Q(w)| 的超额部分,
-        # 等于把 fake-quant 误差本身当正则 —— 与教师无关, 也不需要球心。
-        if _w["enabled"] and _w.get("mode", "hard") == "quant" and self._pairs:
-            _bits = int(_w.get("quant_bits", 8) or 8)
-            _beta = float(_w.get("quant_beta", 0.5))
-            _delta = float(_w.get("quant_delta", 0.0) or 0.0)
-            _qmax = float(2 ** (_bits - 1) - 1)
-            _terms, _rels = [], []
-            _means = []
-            for p, _a in self._pairs:
-                _scale = p.detach().abs().max() / _qmax
-                if float(_scale) < 1e-12:
-                    continue
-                _q = (torch.round(p / _scale) * _scale).detach()
-                # 残差用"格距"为单位: |w-Q(w)|/scale ∈ [0, 0.5], 与权重绝对量级无关。
-                # 用绝对残差的话 (权重 ~1e-2, 残差 ~1e-3) 平方后 ~1e-6, 惩罚恒为 0
-                # —— 实测 step0 就打出 w_quant=0.0000, 等于又一个空转平台。
-                _res = ((p - _q).abs() / _scale)
-                _rels.append(float(_res.detach().max()))
-                # max 恒为 ~0.5(26 万个元素里总有一个落在格点中间), 平均值才说明
-                # "整体离格点有多远"; 机制若真在拉, 这个均值该逐期下降。
-                _means.append(_res.detach().mean())
-                if _delta > 0.0:
-                    _res = (_res - _delta).clamp(min=0.0)
-                # 逐张量取均值再跨张量平均: 惩罚量级与张量个数/元素数解耦,
-                # 梯度也不至于被 267k 元素摊薄成 0。
-                _terms.append(_res.pow(2).mean())
-            if _terms:
-                pen4 = _beta * torch.stack(_terms).mean()
-                stats["w_quant"] = float(pen4.detach())
-                stats["w_qres_max_q"] = max(_rels)   # 0.5=刚好落在两格点中间, 越小越贴格点
-                stats["w_qres_mean_q"] = float(torch.stack(_means).mean())
-                total = pen4 if total is None else total + pen4
+        if _w["enabled"]:
+            _wt = get_weight_term(_w.get("mode", "hard"))
+            if _wt is not None:
+                pen, wstats = _wt.penalty(self, _w)
+                if pen is not None:
+                    stats.update(wstats)
+                    total = pen if total is None else total + pen
 
         # 视图的随机种子跟着 step 走: 种子恒定时每步生成的是同一批视图,
         # 组内多样性会退化成"只有一张图", 优势也跟着退化。

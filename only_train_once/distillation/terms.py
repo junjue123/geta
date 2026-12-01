@@ -339,3 +339,98 @@ def get_feature_term(mode):
 
 def list_feature_terms():
     return sorted(FEATURE_TERMS)
+
+
+# =============================================================================
+# 权重层 term: weight.mode 的"球惩罚"实现
+# =============================================================================
+class WeightTerm:
+    """权重正则 term 基类。hard 模式不是 term —— 它是 opt.step() 之后的事后投影,
+    留在 optimizer 侧; 这里只收"加进 loss 的惩罚项"。
+    """
+
+    name = "base"
+
+    def penalty(self, rt, cfg):
+        """返回 (pen_or_None, stats)。stats 的键就是日志里的名字。"""
+        raise NotImplementedError
+
+
+class SoftBallTerm(WeightTerm):
+    """W3 软球: 越界量用平方惩罚回拉(而不是每步事后硬投影)。"""
+
+    name = "soft"
+
+    def penalty(self, rt, cfg):
+        if not rt.anchor:
+            return None, {}
+        _eps = float(cfg["epsilon0"])
+        _beta = float(cfg.get("soft_beta", 0.05))
+        _an = rt._anchor_norm_t
+        # 相对越界量对小范数张量没有意义(||a||~1e-4 时 limit=5e-6, 一点漂移
+        # 就让比值上千, 平方后直接把 loss 打成 NaN)。所以只约束 ||a||>1e-3 的张量,
+        # 并把比值 clamp 到 [0,3], 再**取均值**而不是求和 —— 与张量个数、范数量级解耦。
+        _valid = _an > 1e-3
+        _dn = torch.stack(torch._foreach_norm([p - a for p, a in rt._pairs], 2.0))
+        # 与硬投影同一条判据: 结构被剪枝改过(nnz 变了)的张量不算"漂移",
+        # 惩罚它等于把剪枝撤销(joint 段每步会误伤 ~43 个张量)。
+        _nnz = torch.stack([torch.count_nonzero(p).double() for p, _ in rt._pairs])
+        _valid = _valid & (_nnz == rt._anchor_nnz_t)
+        _limit = (_eps * _an).clamp(min=1e-12)
+        _rel = (_dn / _limit - 1.0).clamp(min=0.0, max=3.0)
+        _rel = torch.where(_valid, _rel, torch.zeros_like(_rel))
+        _denom = _valid.sum().clamp(min=1).to(_rel.dtype)
+        pen = _beta * (_rel * _rel).sum() / _denom
+        _ratio = torch.where(_valid, _dn / _an.clamp(min=1e-12), torch.zeros_like(_dn))
+        st = {"w_soft": float(pen.detach())}
+        st["w_rel_p90"] = float(torch.quantile(_ratio, 0.9)) if _ratio.numel() >= 2 else 0.0
+        return pen, st
+
+
+class QuantGridTerm(WeightTerm):
+    """W4 量化球: 罚"潜在权重离 8bit 量化格点有多远"。"""
+
+    name = "quant"
+
+    def penalty(self, rt, cfg):
+        if not rt._pairs:
+            return None, {}
+        _bits = int(cfg.get("quant_bits", 8) or 8)
+        _beta = float(cfg.get("quant_beta", 0.5))
+        _delta = float(cfg.get("quant_delta", 0.0) or 0.0)
+        _qmax = float(2 ** (_bits - 1) - 1)
+        _terms, _rels = [], []
+        _means = []
+        for p, _a in rt._pairs:
+            _scale = p.detach().abs().max() / _qmax
+            if float(_scale) < 1e-12:
+                continue
+            _q = (torch.round(p / _scale) * _scale).detach()
+            # 残差用"格距"为单位: |w-Q(w)|/scale ∈ [0, 0.5], 与权重绝对量级无关。
+            # 用绝对残差的话 (权重 ~1e-2, 残差 ~1e-3) 平方后 ~1e-6, 惩罚恒为 0
+            # —— 实测 step0 就打出 w_quant=0.0000, 等于又一个空转平台。
+            _res = ((p - _q).abs() / _scale)
+            _rels.append(float(_res.detach().max()))
+            # max 恒为 ~0.5(26 万个元素里总有一个落在格点中间), 平均值才说明
+            # "整体离格点有多远"; 机制若真在拉, 这个均值该逐期下降。
+            _means.append(_res.detach().mean())
+            if _delta > 0.0:
+                _res = (_res - _delta).clamp(min=0.0)
+            # 逐张量取均值再跨张量平均: 惩罚量级与张量个数/元素数解耦,
+            # 梯度也不至于被 267k 元素摊薄成 0。
+            _terms.append(_res.pow(2).mean())
+        if not _terms:
+            return None, {}
+        pen4 = _beta * torch.stack(_terms).mean()
+        st = {"w_quant": float(pen4.detach())}
+        st["w_qres_max_q"] = max(_rels)   # 0.5=刚好落在两格点中间, 越小越贴格点
+        st["w_qres_mean_q"] = float(torch.stack(_means).mean())
+        return pen4, st
+
+
+WEIGHT_TERMS = {t.name: t for t in (SoftBallTerm(), QuantGridTerm())}
+
+
+def get_weight_term(mode):
+    """soft/quant 取 term；hard 或未知取值返回 None（历史行为：不加惩罚、由投影负责）。"""
+    return WEIGHT_TERMS.get(str(mode))
