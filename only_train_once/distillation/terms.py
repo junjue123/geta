@@ -396,6 +396,8 @@ class QuantGridTerm(WeightTerm):
         if not rt._pairs:
             return None, {}
         _bits = int(cfg.get("quant_bits", 8) or 8)
+        if _bits < 2:
+            raise ValueError("quant_bits 应 >= 2; 1-bit 不能沿用 qmax=2^(bits-1)-1 的格点")
         _beta = float(cfg.get("quant_beta", 0.5))
         _delta = float(cfg.get("quant_delta", 0.0) or 0.0)
         _qmax = float(2 ** (_bits - 1) - 1)

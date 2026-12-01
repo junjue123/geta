@@ -66,7 +66,7 @@ def main():
     full = {
         "enabled": True,
         "teacher": {"hist": {"enabled": True},
-                    "cf": {"enabled": True, "views": 3}},
+                    "cf": {"enabled": True}},
         "decision": {"enabled": True, "group_size": 8,
                      "reward": {"teacher_agreement": 1.0, "clean_consistency": 0.5},
                      "advantage": {"normalize_std": False, "mode": "positive"},

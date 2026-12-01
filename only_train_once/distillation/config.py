@@ -625,8 +625,10 @@ def validate(cfg):
         raise DistillConfigError("weight.eps_floor 应在 [0, 1]")
     if not (0.0 < float(flat.get("weight.eps_auto_mult", 8.0)) <= 64.0):
         raise DistillConfigError("weight.eps_auto_mult 应在 (0, 64]")
-    if flat["weight.kappa"] < 0:
+    if not (0.0 <= flat["weight.kappa"]):
         raise DistillConfigError("weight.kappa 应 >= 0")
+    if not (2 <= int(flat["weight.quant_bits"])):
+        raise DistillConfigError("weight.quant_bits 应 >= 2; 1-bit 需独立的二值量化格点实现")
     if not (0 <= flat["ramp.steps"] <= 200):
         raise DistillConfigError("ramp.steps 应在 [0, 200]")
     if not (0.0 < flat["diagnostics.effective_rank.p_star"] < 1.0):

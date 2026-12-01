@@ -48,7 +48,10 @@ class RCAJSController:
     ):
         self.total_groups = total_groups
         self.target_sparsity = target_sparsity  # 目标稀疏度 (0~1)
-        self.target_num_groups = int(total_groups * (1 - target_sparsity))  # 目标重要组数
+        # 与 compute_period_budget_groups / compute_cum_target_groups 统一用 round，
+        # 避免目标 1.5 组时控制器要剪 2 组、预算策略却只允许剪 1 组。
+        target_pruned = int(round(target_sparsity * total_groups))
+        self.target_num_groups = total_groups - target_pruned  # 目标重要组数
         self.beta_p = beta_p  # 自适应速率系数
         self.lambda_stability = lambda_stability  # Lagrangian 稳定性权重
         self.phi_b_threshold = phi_b_threshold  # 位宽自适应触发阈值
@@ -262,7 +265,7 @@ class RCAJSController:
                 target_redundant = self.total_groups - self.target_num_groups
                 self.logger.info(
                     f"[DACO][RCAJS] early_stop triggered: active_redundant={num_active_redundant}<=0 "
-                    f"pruned={self.total_groups - num_active_redundant} "
+                    f"pruned={target_redundant - num_active_redundant} "
                     f"target_keep={self.target_num_groups} target_redundant={target_redundant}"
                 )
             return True
@@ -513,8 +516,8 @@ class RCAJSController:
 
         # 4. 提前停止检查
         target_redundant = self.total_groups - self.target_num_groups
-        num_active_redundant = self.total_groups * self.target_sparsity - num_pruned_groups
-        early_stop = self.should_early_stop(int(max(0, num_active_redundant)))
+        num_active_redundant = target_redundant - num_pruned_groups
+        early_stop = self.should_early_stop(num_active_redundant)
 
         # 5. 计算自适应剪枝率
         prune_rate = self.compute_adaptive_prune_rate(base_rate)
@@ -604,7 +607,7 @@ class RCAJSBudgetPolicy(BudgetPolicy):
         state = opt.rcajs.step(num_pruned_groups=pruned_count, score_dist=scores)
         adaptive_K = opt.rcajs.compute_period_budget_groups(opt.total_num_groups, pruned_count)
         remain_to_target = max(
-            0, int(opt.total_num_groups * opt.rcajs.target_sparsity) - pruned_count)
+            0, (opt.rcajs.total_groups - opt.rcajs.target_num_groups) - pruned_count)
         return int(min(adaptive_K, remain_to_target)), state
 
 

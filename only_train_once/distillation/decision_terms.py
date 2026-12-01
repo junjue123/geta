@@ -188,7 +188,12 @@ class PGDecisionTerm(DecisionTerm):
         else:
             adv = R - R.mean(dim=1, keepdim=True)
         if d["advantage"]["normalize_std"]:
-            adv = adv / (R.std(dim=1, keepdim=True) + 1e-6)
+            std = R.std(dim=1, keepdim=True)
+            # fixed/hybrid 在退化组刻意用固定参考点产生非零 advantage；
+            # 此时 R.std=0，继续除以 1e-6 会把优势放大百万倍。
+            if adv_mode in ("fixed_ref", "hybrid_ref"):
+                std = torch.where(std > 1e-6, std, torch.ones_like(std))
+            adv = adv / (std + 1e-6)
         # 232: 对错混合组掩码。全对/全错组在正确性维度上无信息; 若还按 margin 大小给梯度,
         # 模型被推着"更自信"而非"更对"(v168/v169 末期训练集 acc 0.8851->0.8502 为证)。
         _mixed = ((C.min(dim=1).values <= 0.5) & (C.max(dim=1).values >= 0.5)).float()

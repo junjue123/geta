@@ -816,9 +816,28 @@ class DistillRuntime:
         # 分发只认注册表: 新增一种特征蒸馏 = 写 FeatureTerm 子类 + 注册一行,
         # 不再往这里加 if/elif。multi_teacher=0 的 term 走单教师编排器。
         term = get_feature_term(self._feature_mode)
+        f = self.cfg["feature"]
         if term.multi_teacher:
             return self._feature_loss_v2(X, term, ce_ref=ce_ref)
-        return self._feature_loss_chan_kl(X, term)
+        loss, fstats = self._feature_loss_chan_kl(X, term)
+        if loss is None:
+            return None, fstats
+        # 单教师 Chan-KL 也走公共强度语义；此前 target_ratio 和中间 schedule
+        # 只对 v2 路径生效，配置开着但 loss 逐位不变。
+        sched = self._feature_schedule()
+        loss = loss * sched
+        fstats["feat_schedule"] = sched
+        pulse = self._pulse_scale()
+        tr = float(f.get("target_ratio", 0.0) or 0.0) * pulse
+        if tr > 0 and ce_ref is not None:
+            raw = float(loss.detach())
+            scale = min(1000.0, tr * float(ce_ref) / (raw + 1e-8))
+            loss = loss * scale
+            fstats["feat_scale"] = scale
+            fstats["feat_ratio"] = raw * scale / (float(ce_ref) + 1e-8)
+            if pulse != 1.0:
+                fstats["feat_pulse"] = pulse
+        return loss, fstats
 
     def _s2h_loss(self, X, ce_ref, phase=None):
         """F6: soft(关 fake-quant) -> hard(量化) 的特征一致性。
@@ -1124,6 +1143,7 @@ class DistillRuntime:
                 self._record_tw(ep, cka, w, {n: losses_by_ep.get(ep, 0.0)})
 
         fstats = {f"feat_{k}": v for k, v in per.items()}
+        fstats["feat_schedule"] = sched
         # 强度脉冲(F10)只能改 target_ratio 本身: 乘在 loss 上会被下面的 scale 抵消。
         pulse = self._pulse_scale()
         tr = float(f.get("target_ratio", 0.0) or 0.0) * pulse
