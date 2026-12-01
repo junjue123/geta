@@ -591,29 +591,66 @@ def model_spec(model_name, num_classes=None, img_size=None):
     return spec
 
 
+# ---- 主干构造注册表 ----
+# 新增架构三步: ①写一个 builder(num_classes)->nn.Module ②在 _BACKBONE_BUILDERS 加一行
+# ③在 MODEL_ZOO 加元数据(num_classes/img_size/norm)。不再需要动 if 链。
+# torchvision 名字(如 "resnet34")不必注册, 兜底分支按 getattr 构建。
+def _mk_resnet20(nc):
+    from sanity_check.backends.resnet20_cifar10 import ResNet20, BasicBlock
+    return ResNet20(BasicBlock, [3, 3, 3], num_classes=nc)
+
+
+def _mk_resnet56(nc):
+    from sanity_check.backends.resnet20_cifar10 import ResNet20, BasicBlock
+    return ResNet20(BasicBlock, [9, 9, 9], num_classes=nc)
+
+
+def _mk_vgg7(nc):
+    from sanity_check.backends.vgg7 import VGG7_BN
+    return VGG7_BN(vgg_cfg=[128, 128, "M", 256, 256, "M", 512, 512, "M"],
+                   num_classes=nc, batch_norm=True)
+
+
+def _mk_resnet18_imagenet(nc):
+    from sanity_check.backends.resnets_imagenet import ResNet, BasicBlock
+    return ResNet(BasicBlock, [2, 2, 2, 2], num_classes=nc)
+
+
+def _mk_resnet50_imagenet(nc):
+    from sanity_check.backends.resnets_imagenet import ResNet, Bottleneck
+    return ResNet(Bottleneck, [3, 4, 6, 3], num_classes=nc)
+
+
+_BACKBONE_BUILDERS = {
+    "resnet20": _mk_resnet20,
+    "resnet56": _mk_resnet56,
+    "vgg7": _mk_vgg7,
+    "resnet18_imagenet": _mk_resnet18_imagenet,
+    "resnet50_imagenet": _mk_resnet50_imagenet,
+}
+
+
+def register_backbone(name, builder):
+    """外部架构接入点: register_backbone("mine", fn) 后 _build_backbone 就能建。
+
+    注意 --model 的 choices 来自 MODEL_ZOO, 所以要同时把元数据写进 MODEL_ZOO,
+    否则 argparse 阶段就会被拒(有意为之: 不允许"能建但不知道 num_classes/img_size")。
+    """
+    _BACKBONE_BUILDERS[str(name)] = builder
+    return builder
+
+
 def _build_backbone(model_name, num_classes):
-    if model_name == "resnet20":
-        from sanity_check.backends.resnet20_cifar10 import ResNet20, BasicBlock
-        return ResNet20(BasicBlock, [3, 3, 3], num_classes=num_classes)
-    if model_name == "resnet56":
-        from sanity_check.backends.resnet20_cifar10 import ResNet20, BasicBlock
-        return ResNet20(BasicBlock, [9, 9, 9], num_classes=num_classes)
-    if model_name == "vgg7":
-        from sanity_check.backends.vgg7 import VGG7_BN
-        return VGG7_BN(vgg_cfg=[128, 128, "M", 256, 256, "M", 512, 512, "M"],
-                       num_classes=num_classes, batch_norm=True)
-    if model_name in ("resnet18_imagenet", "resnet50_imagenet"):
-        from sanity_check.backends.resnets_imagenet import ResNet, BasicBlock, Bottleneck
-        if model_name == "resnet18_imagenet":
-            return ResNet(BasicBlock, [2, 2, 2, 2], num_classes=num_classes)
-        return ResNet(Bottleneck, [3, 4, 6, 3], num_classes=num_classes)
+    fn = _BACKBONE_BUILDERS.get(model_name)
+    if fn is not None:
+        return fn(num_classes)
     import torchvision.models as tvm
-    fn = getattr(tvm, model_name, None)
-    if fn is None:
-        raise ValueError(f"Unknown model: {model_name}")
-    return fn(weights=None, num_classes=num_classes)
-
-
+    tv = getattr(tvm, model_name, None)
+    if tv is None:
+        raise ValueError(
+            f"Unknown model: {model_name}; 已注册 {sorted(_BACKBONE_BUILDERS)}, "
+            "torchvision 兜底也没找到同名构造")
+    return tv(weights=None, num_classes=num_classes)
 # ===========================================================================
 # 量化模式归一化
 #   quant_mode 只允许三种语义: weight_and_activation / weight_only / none。
