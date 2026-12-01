@@ -1,0 +1,97 @@
+# 对照：hybrid_ref + boundary_only + gs4，视图改用 batch(训练)BN 给梯度，检验 ep3 单调下滑是否来自 eval-BN 视角
+model: resnet20
+modes: daco
+quant_mode: none
+
+epochs: 3
+cooldown_epochs: 0
+warmup_epochs: 0
+init_from: outputs/warmup_fp/checkpoints/resnet20_baseline_ep100.pt
+seed: 1
+deterministic: false
+lr: 0.001
+lr_eta_min_ratio: 0.01
+variant: adam
+
+dataset:
+  data_dir: datasets/cifar10
+  batch_size: 128
+  num_workers: 4
+  eval_batch_size: 256
+  normalization:
+    mean: [0.4914, 0.4822, 0.4465]
+    std: [0.2023, 0.1994, 0.2010]
+  augmentation:
+    random_crop_padding: 4
+    random_horizontal_flip: true
+
+optimizer:
+  lr_quant: 0.001
+  weight_decay: 0.0001
+  importance_criteria: default
+  projection_periods: 1
+  projection_steps: 1
+  pruning_steps: 1
+prototypes:
+  max_samples: 0
+debug:
+  random_data: false
+  quick_test: false
+  legacy_data: false
+
+out: outputs/audit_decision_hybrid_vbnbatch_3ep
+ckpt_every: 1
+prune_shape: linear
+prune_floor: 0.0
+prune_budget: fixed
+logging:
+  level: info
+compression:
+  target_group_sparsity: 0.30
+  bit_reduction: 0
+  phi_b_threshold: 0.9
+  bit_schedule: auto
+  phi_a_threshold: 0.9
+  kappa: 0.5
+  W: 5
+  beta_p: 1.0
+  diffusion_noise_init: 0.0
+  diffusion_noise_ratio: 0.0
+
+distill:
+  enabled: true
+  teacher:
+    source: trajectory
+    hist:
+      enabled: false
+    cf:
+      enabled: false
+  decision:
+    enabled: true
+    group_size: 4
+    view_bn: batch
+    augment_modes: [identity, flip]
+    severity: mid
+    reward:
+      correctness: true
+      correctness_mode: binary
+      teacher_agreement: 0.0
+      clean_consistency: 0.0
+      teacher_kl: 0.0
+    advantage:
+      normalize_std: true
+      mode: hybrid_ref
+      boundary_only: true
+    ref_kl:
+      enabled: false
+      beta: 0.0
+  feature:
+    enabled: false
+  weight:
+    enabled: false
+  ramp:
+    enabled: false
+  diagnostics:
+    jsonl:
+      enabled: true
+      every_steps: 1
