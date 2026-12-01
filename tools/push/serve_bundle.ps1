@@ -60,9 +60,19 @@ if (Test-Path $pidFile) {
 }
 $logOut = Join-Path $OutDir "server.out"
 $logErr = Join-Path $OutDir "server.err"
-# 用 cmd /c start /b 起服务：直接 Start-Process python 会让调用方（尤其嵌套 powershell.exe）一直等着子进程退出
-$launch = "`"$py`" -m http.server $Port --bind 0.0.0.0 --directory `"$OutDir`" > `"$logOut`" 2> `"$logErr`""
-Start-Process -FilePath "cmd.exe" -ArgumentList "/c","start","/b",$launch -WindowStyle Hidden | Out-Null
+$bat = Join-Path $OutDir "serve.bat"
+# 用 WMI 创建进程 + 批处理文件转义：进程完全脱离当前控制台（Start-Process 会让嵌套 powershell 一直等子进程），
+# 批处理里再处理带空格的路径，避免 cmd /c 的多层引号问题。
+$batLines = @(
+    "@echo off",
+    "`"$py`" -m http.server $Port --bind 0.0.0.0 --directory `"$OutDir`" > `"$logOut`" 2> `"$logErr`""
+)
+[System.IO.File]::WriteAllLines($bat, $batLines, (New-Object System.Text.ASCIIEncoding))
+$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine      = "cmd.exe /c `"$bat`""
+    CurrentDirectory = $OutDir
+}
+if ($res.ReturnValue -ne 0) { throw "创建 HTTP 服务进程失败，ReturnValue=$($res.ReturnValue)" }
 Start-Sleep -Seconds 3
 $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $conn) { throw "HTTP 服务没起来（端口 $Port 未监听），看 $logErr" }
